@@ -614,9 +614,17 @@ const char *nm_air_compiler_revision(void) {
             return e && e[0] != '\0' && e[0] != '0';
         };
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        std::string tag = "air-to-nir-v122-tpcap" + std::to_string(fstpcap) +
+        std::string tag = "air-to-nir-v123-valufma-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
+        const char *cs_nosalu_env = std::getenv("NM_AIR_CS_NOSALU");
+        if (cs_nosalu_env && (cs_nosalu_env[0] == '0' || cs_nosalu_env[0] == '1')) {
+            tag += (cs_nosalu_env[0] == '1') ? "-csns1" : "-csns0";
+        }
+        const char *fs_nosalu_env = std::getenv("NM_AIR_FS_NOSALU");
+        if (fs_nosalu_env && (fs_nosalu_env[0] == '0' || fs_nosalu_env[0] == '1')) {
+            tag += (fs_nosalu_env[0] == '1') ? "-fsns1" : "-fsns0";
+        }
         if (force_fine_deriv) tag += "-finederiv";
         if (no_par_imgblk) tag += "-noparimgblk";
         if (no_shfl_deriv) tag += "-noshflderiv";
@@ -2638,18 +2646,106 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         compiler->ir3_gfx != nullptr &&
         (entry->stage == nm::air::AirStage::Vertex || entry->stage == nm::air::AirStage::Fragment);
     bool use_cs_nosalu = false;
-    if (entry->stage == nm::air::AirStage::Compute && compiler->ir3_nosalu != nullptr) {
-        const bool has_fixed_ls =
-            (lopts.local_size_override[0] || lopts.local_size_override[1] || lopts.local_size_override[2]) ||
-            (entry->reqd_workgroup_size[0] || entry->reqd_workgroup_size[1] || entry->reqd_workgroup_size[2]);
-        if (has_fixed_ls) {
-            const uint32_t ls0 = lopts.local_size_override[0] ? lopts.local_size_override[0]
-                                 : (entry->reqd_workgroup_size[0] ? entry->reqd_workgroup_size[0] : 1u);
-            const uint32_t ls1 = lopts.local_size_override[1] ? lopts.local_size_override[1]
-                                 : (entry->reqd_workgroup_size[1] ? entry->reqd_workgroup_size[1] : 1u);
-            const uint32_t ls2 = lopts.local_size_override[2] ? lopts.local_size_override[2]
-                                 : (entry->reqd_workgroup_size[2] ? entry->reqd_workgroup_size[2] : 1u);
-            use_cs_nosalu = (ls0 * ls1 * ls2 == 1u);
+    if ((entry->stage == nm::air::AirStage::Compute ||
+         (entry->stage == nm::air::AirStage::Fragment && !use_gfx_preamble)) &&
+        compiler->ir3_nosalu != nullptr) {
+        const bool is_compute = (entry->stage == nm::air::AirStage::Compute);
+        if (is_compute) {
+            const bool has_fixed_ls =
+                (lopts.local_size_override[0] || lopts.local_size_override[1] || lopts.local_size_override[2]) ||
+                (entry->reqd_workgroup_size[0] || entry->reqd_workgroup_size[1] || entry->reqd_workgroup_size[2]);
+            if (has_fixed_ls) {
+                const uint32_t ls0 = lopts.local_size_override[0] ? lopts.local_size_override[0]
+                                     : (entry->reqd_workgroup_size[0] ? entry->reqd_workgroup_size[0] : 1u);
+                const uint32_t ls1 = lopts.local_size_override[1] ? lopts.local_size_override[1]
+                                     : (entry->reqd_workgroup_size[1] ? entry->reqd_workgroup_size[1] : 1u);
+                const uint32_t ls2 = lopts.local_size_override[2] ? lopts.local_size_override[2]
+                                     : (entry->reqd_workgroup_size[2] ? entry->reqd_workgroup_size[2] : 1u);
+                use_cs_nosalu = (ls0 * ls1 * ls2 == 1u);
+            }
+        }
+        if (!use_cs_nosalu) {
+            // Adreno 740/750 SALU (r48..r55) cannot execute cat3 mad.f32 / mad.f16;
+            // compute kernels with FMA loops (even 1 fma in a loop, e.g. tiled GEMM /
+            // UniXNU-Bench fma_fp32) and ALU-heavy fragment shaders (raymarching /
+            // fractal / PBR) thrash SALU with mul+add+(ss)+mov swaps instead of
+            // issuing native vector mad.f32/mad.f16.
+            const uint32_t fma_thr = is_compute ? 1u : 4u;
+            const uint32_t alu_thr = is_compute ? 8u : 24u;
+            const nm::air::AirFunction *efn = nullptr;
+            for (const auto &fn : mod.functions) {
+                if (!fn.is_declaration &&
+                    (fn.value_id == entry->func_val_id || fn.name == entry->func_name)) {
+                    efn = &fn;
+                    break;
+                }
+            }
+            if (efn) {
+                auto is_fp_type = [&](uint32_t tid) -> bool {
+                    for (int depth = 0; depth < 8 && tid < mod.types.size(); ++depth) {
+                        const nm::air::AirType &t = mod.types[tid];
+                        if (t.kind == nm::air::TypeKind::Vector) {
+                            tid = t.elem_type;
+                            continue;
+                        }
+                        return t.kind == nm::air::TypeKind::Half ||
+                               t.kind == nm::air::TypeKind::BFloat16 ||
+                               t.kind == nm::air::TypeKind::Float ||
+                               t.kind == nm::air::TypeKind::Double;
+                    }
+                    return false;
+                };
+                auto is_fp_fma_intrinsic = [](const std::string &name) -> bool {
+                    return name.rfind("air.fma.", 0) == 0 ||
+                           name.rfind("air.fast_fma.", 0) == 0 ||
+                           name.rfind("air.mad.", 0) == 0 ||
+                           name.rfind("air.fast_mad.", 0) == 0 ||
+                           name.rfind("llvm.fma.", 0) == 0 ||
+                           name.rfind("llvm.fmuladd.", 0) == 0;
+                };
+                uint32_t fma_ops = 0u;
+                uint32_t alu_ops = 0u;
+                std::vector<const nm::air::AirFunction *> work;
+                std::unordered_set<const nm::air::AirFunction *> visited;
+                work.push_back(efn);
+                visited.insert(efn);
+                for (size_t wi = 0u; wi < work.size() && !use_cs_nosalu; ++wi) {
+                    const nm::air::AirFunction *cur_fn = work[wi];
+                    for (const auto &bb : cur_fn->blocks) {
+                        for (const auto &ins : bb.insts) {
+                            if (ins.kind == nm::air::InstKind::Call && ins.callee_val_id != 0u) {
+                                const nm::air::AirFunction *cal = mod.lookup_function(ins.callee_val_id);
+                                if (!cal) continue;
+                                if (!cal->is_declaration) {
+                                    if (visited.size() < 64u && visited.insert(cal).second) {
+                                        work.push_back(cal);
+                                    }
+                                } else if (is_fp_fma_intrinsic(cal->name) && is_fp_type(ins.type_id)) {
+                                    if (++fma_ops >= fma_thr) {
+                                        use_cs_nosalu = true;
+                                        break;
+                                    }
+                                }
+                            } else if (ins.kind == nm::air::InstKind::BinOp &&
+                                       is_fp_type(ins.type_id) &&
+                                       (ins.opcode == 0u /* FAdd */ ||
+                                        ins.opcode == 1u /* FSub */ ||
+                                        ins.opcode == 2u /* FMul */)) {
+                                if (++alu_ops >= alu_thr) {
+                                    use_cs_nosalu = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (use_cs_nosalu) break;
+                    }
+                }
+            }
+        }
+        const char *nosalu_env = std::getenv(is_compute ? "NM_AIR_CS_NOSALU" : "NM_AIR_FS_NOSALU");
+        if (nosalu_env) {
+            if (nosalu_env[0] == '1') use_cs_nosalu = true;
+            else if (nosalu_env[0] == '0') use_cs_nosalu = false;
         }
     }
     void *ir3_handle = use_gfx_preamble

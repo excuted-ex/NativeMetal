@@ -582,6 +582,10 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     put_lstr(buf, nm_air_compiler_revision());
     const char *ir3_dbg = std::getenv("IR3_SHADER_DEBUG");
     put_lstr(buf, ir3_dbg ? ir3_dbg : "");
+    const char *cs_nosalu = std::getenv("NM_AIR_CS_NOSALU");
+    put_lstr(buf, cs_nosalu ? cs_nosalu : "");
+    const char *fs_nosalu = std::getenv("NM_AIR_FS_NOSALU");
+    put_lstr(buf, fs_nosalu ? fs_nosalu : "");
     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
     put_u32(buf, req->global_addr_buffer_mask);
