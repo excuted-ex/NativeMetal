@@ -3670,9 +3670,15 @@ static inline uint64_t nm_v2_owned_pool_bucket_bytes(uint64_t reqBytes) {
 static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytes = 32ULL * 1024ULL * 1024ULL;
 static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
     if (nm_v2_is_window_server_proc()) {
+#if !TARGET_OS_OSX
+        // iOS WindowServer: bound resident transient render-texture pool to 96 MiB
+        // (was 192 MiB macOS Stage Manager budget); override for tests via env.
+        return nm_v2_cache_env_mb("NM_V2_OWNED_TEX_POOL_MAX_MB", 96ULL, 32ULL, 512ULL);
+#else
         // Stage Manager + Liquid Glass hold 50-100+ transient render textures across multiple
         // visible app groups; 192 MiB / 128 entries prevents pool thrashing on 16+ GiB macOS.
         return 192ULL * 1024ULL * 1024ULL;
+#endif
     }
     return 64ULL * 1024ULL * 1024ULL;
 }
@@ -3688,7 +3694,13 @@ static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
     return (single < maxPool) ? single : maxPool;
 }
 static inline size_t nm_v2_owned_tex_pool_max_count(void) {
-    if (nm_v2_is_window_server_proc()) return 128u;
+    if (nm_v2_is_window_server_proc()) {
+#if !TARGET_OS_OSX
+        return 96u;
+#else
+        return 128u;
+#endif
+    }
     return 64u;
 }
 static inline uint64_t nm_v2_owned_tex_pool_idle_ttl_ns(void) {
@@ -5030,8 +5042,26 @@ static inline uint64_t nm_v2_data_arena_chunk_bytes(void) {
 static inline uint64_t nm_v2_desc_arena_chunk_bytes(void) {
     return nm_v2_is_window_server_proc() ? kNMV2DescArenaChunkBytesWs : kNMV2DescArenaChunkBytesClient;
 }
+static inline uint64_t nm_v2_cache_env_mb(const char *name, uint64_t def_mb, uint64_t min_mb, uint64_t max_mb) {
+    const char *e = getenv(name);
+    if (!e || !e[0]) return def_mb * 1024ULL * 1024ULL;
+    char *end = nullptr;
+    const unsigned long long v = strtoull(e, &end, 10);
+    if (!end || *end) return def_mb * 1024ULL * 1024ULL;
+    uint64_t mb = (uint64_t)v;
+    if (mb < min_mb) mb = min_mb;
+    if (mb > max_mb) mb = max_mb;
+    return mb * 1024ULL * 1024ULL;
+}
 static inline NSUInteger nm_v2_iosurface_idle_max_count(void) {
-    return nm_v2_is_window_server_proc() ? 384u : 32u;
+    if (!nm_v2_is_window_server_proc()) return 32u;
+#if !TARGET_OS_OSX
+    // iOS WindowServer: a phone does not need 384 full-screen surface roots cached;
+    // keeping the idle import cache small avoids pinning hundreds of MB of CA drawables.
+    return 128u;
+#else
+    return 384u;
+#endif
 }
 // R9: With Adreno740 O(pages) phys_index_ preflight, coherent RO IOSurface imports are enabled by
 // default (zero map/submit/complete CPU cache maintenance); set NATIVE_METAL_IOSURFACE_ALLOW_RO=0
@@ -5041,11 +5071,18 @@ static inline BOOL nm_v2_iosurface_allow_ro_import(void) {
     return !(env && env[0] == '0');
 }
 static inline uint64_t nm_v2_iosurface_idle_max_bytes(void) {
-    // v348/v559: 3x rotating 3000x2120 fullscreen CAMetalLayer swapchain drawables require ~77 MiB,
-    // and multi-window event-driven apps (e.g. RDP/Windows App with 2-3 connections) can keep 6-9
-    // live externally-owned UBWC4 companions (~154-231 MiB) in _idleIoSurfaceLru. Non-publisher
-    // entries still expire at 1.5s, so 256 MiB avoids evicting live windows' companion surfaces.
-    return 256ULL * 1024ULL * 1024ULL;
+    // v348/v559: 3x rotating 3000x2120 fullscreen CAMetalLayer swapchain drawables require ~77 MiB.
+    // v559 (upstream #145) keeps live externally-owned UBWC4 companions out of eviction and uses a
+    // 256 MiB macOS budget for multi-window apps; fuxi's 8 GB iOS target defaults lower (96 MiB for
+    // WindowServer, 128 MiB clients) and can be raised at runtime with NM_V2_IOSURFACE_IDLE_MAX_MB.
+#if !TARGET_OS_OSX
+    const uint64_t wsDefaultMb = 96ULL;
+#else
+    const uint64_t wsDefaultMb = 256ULL;
+#endif
+    return nm_v2_cache_env_mb("NM_V2_IOSURFACE_IDLE_MAX_MB",
+                              nm_v2_is_window_server_proc() ? wsDefaultMb : 128ULL,
+                              16ULL, 1024ULL);
 }
 static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
     return nm_v2_is_window_server_proc() ? (5000ULL * 1000ULL * 1000ULL) : (1500ULL * 1000ULL * 1000ULL);
@@ -5057,7 +5094,11 @@ static inline uint64_t nm_v2_iosurface_idle_unowned_ttl_ns(void) {
     return nm_v2_is_window_server_proc() ? (1000ULL * 1000ULL * 1000ULL) : 0ULL;
 }
 static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
+#if !TARGET_OS_OSX
+    return nm_v2_is_window_server_proc() ? (32ULL * 1024ULL * 1024ULL) : (32ULL * 1024ULL * 1024ULL);
+#else
     return nm_v2_is_window_server_proc() ? (64ULL * 1024ULL * 1024ULL) : (32ULL * 1024ULL * 1024ULL);
+#endif
 }
 static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1024ULL;
 static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
