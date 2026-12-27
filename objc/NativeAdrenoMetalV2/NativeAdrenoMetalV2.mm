@@ -158,6 +158,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "NativeMetalV2FFI.h"
 #include "NativeMetalXR10.h"
 #include "NativeMetalPsoCache.hpp"
+#include "NativeMetalCallerCache.hpp"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
@@ -44755,6 +44756,14 @@ static inline Class nm_v2_device_superclass(void) {
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
 #if !TARGET_OS_OSX
+static uint64_t nm_v2_caller_image_flags(void *address) {
+    static nm_caller::Cache sCache;
+    return sCache.flags(reinterpret_cast<uintptr_t>(address), [](uintptr_t raw) -> const char * {
+        Dl_info info{};
+        return dladdr(reinterpret_cast<const void *>(raw), &info) ? info.dli_fname : nullptr;
+    });
+}
+
 static inline BOOL nm_v2_is_webkit_gpu_or_angle_caller(void) {
     static BOOL sDisabled = NO;
     static BOOL sIsWebKitGpu = NO;
@@ -44771,13 +44780,7 @@ static inline BOOL nm_v2_is_webkit_gpu_or_angle_caller(void) {
     void *bt[8] = {};
     const int n = backtrace(bt, 8);
     for (int i = 1; i < n; ++i) {
-        if (!bt[i]) continue;
-        Dl_info caller{};
-        if (dladdr(bt[i], &caller) && caller.dli_fname &&
-            (strstr(caller.dli_fname, "libANGLE-shared.dylib") != nullptr ||
-             strstr(caller.dli_fname, "/WebGPU.framework/") != nullptr)) {
-            return YES;
-        }
+        if (bt[i] && (nm_v2_caller_image_flags(bt[i]) & nm_caller::kAngleOrWebGpu)) return YES;
     }
     return NO;
 }
@@ -44825,12 +44828,9 @@ static inline BOOL nm_v2_is_webkit_gpu_or_angle_caller(void) {
         case MTLGPUFamilyApple3:
             {
                 void *bt[2] = {nullptr, nullptr};
-                if (backtrace(bt, 2) >= 2 && bt[1]) {
-                    Dl_info caller{};
-                    if (dladdr(bt[1], &caller) && caller.dli_fname &&
-                        strstr(caller.dli_fname, "/RenderBox.framework/")) {
-                        return NO;
-                    }
+                if (backtrace(bt, 2) >= 2 && bt[1] &&
+                    (nm_v2_caller_image_flags(bt[1]) & nm_caller::kRenderBox)) {
+                    return NO;
                 }
                 return YES;
             }
