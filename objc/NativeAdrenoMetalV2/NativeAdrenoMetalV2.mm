@@ -3668,6 +3668,17 @@ static inline uint64_t nm_v2_owned_pool_bucket_bytes(uint64_t reqBytes) {
 // floor on 16 GiB tablets (OPD2404) while scaling up to 160 MiB / 128 count / 10s on 24+ GiB
 // macOS UMA desktops (and 48 MiB single-RT on macOS WindowServer for FP16 fullscreen resize).
 static constexpr uint64_t kNMV2OwnedTexPoolMaxSingleBytes = 32ULL * 1024ULL * 1024ULL;
+static inline uint64_t nm_v2_cache_env_mb(const char *name, uint64_t def_mb, uint64_t min_mb, uint64_t max_mb) {
+    const char *e = getenv(name);
+    if (!e || !e[0]) return def_mb * 1024ULL * 1024ULL;
+    char *end = nullptr;
+    const unsigned long long v = strtoull(e, &end, 10);
+    if (!end || *end) return def_mb * 1024ULL * 1024ULL;
+    uint64_t mb = (uint64_t)v;
+    if (mb < min_mb) mb = min_mb;
+    if (mb > max_mb) mb = max_mb;
+    return mb * 1024ULL * 1024ULL;
+}
 static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
     if (nm_v2_is_window_server_proc()) {
 #if !TARGET_OS_OSX
@@ -5041,17 +5052,6 @@ static inline uint64_t nm_v2_data_arena_chunk_bytes(void) {
 }
 static inline uint64_t nm_v2_desc_arena_chunk_bytes(void) {
     return nm_v2_is_window_server_proc() ? kNMV2DescArenaChunkBytesWs : kNMV2DescArenaChunkBytesClient;
-}
-static inline uint64_t nm_v2_cache_env_mb(const char *name, uint64_t def_mb, uint64_t min_mb, uint64_t max_mb) {
-    const char *e = getenv(name);
-    if (!e || !e[0]) return def_mb * 1024ULL * 1024ULL;
-    char *end = nullptr;
-    const unsigned long long v = strtoull(e, &end, 10);
-    if (!end || *end) return def_mb * 1024ULL * 1024ULL;
-    uint64_t mb = (uint64_t)v;
-    if (mb < min_mb) mb = min_mb;
-    if (mb > max_mb) mb = max_mb;
-    return mb * 1024ULL * 1024ULL;
 }
 static inline NSUInteger nm_v2_iosurface_idle_max_count(void) {
     if (!nm_v2_is_window_server_proc()) return 32u;
