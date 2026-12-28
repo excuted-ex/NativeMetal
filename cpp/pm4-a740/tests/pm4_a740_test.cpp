@@ -16047,6 +16047,8 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
 }
 
 int main(int argc, char **argv) {
+    // These tests were written with the GMEM clear-UBWC route off; the test of that route turns it on through its override.
+    setenv("NATIVE_METAL_ENABLE_A740_GMEM_CLEAR_UBWC", "0", 0);
     test_standalone_scanout();
     if (argc == 2 && !std::strcmp(argv[1], "--scanout-only")) return 0;
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
