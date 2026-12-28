@@ -1688,6 +1688,18 @@ static void nm_v2_note_error_once(const char *domain, NSInteger code, NSString *
     if (fresh) nm_v2_oslog_err("%s error %ld: %s", domain, (long)code, text);
 }
 
+// A client that fails every frame repeats the same submit error; stop after a few, so that it does not use up the log
+// budget of nm_v2_oslog_err before a different error shows.
+static BOOL nm_v2_log_repeated(std::atomic<uint32_t> &count) {
+    return count.fetch_add(1u, std::memory_order_relaxed) < 12u;
+}
+
+// Log once why a compute pipeline is nil. MetalPerformanceShaders aborts the process on a nil pipeline.
+static void nm_v2_note_nil_compute_pso(NSString *fn, const char *why, NSError *err) {
+    nm_v2_note_error_once("newComputePSO nil", 0,
+                          [NSString stringWithFormat:@"fn=%@ (%s) %@", fn ?: @"?", why, err.localizedDescription ?: @""]);
+}
+
 // Marks a Metal entry point the driver does not implement or only partly honours: the first call per
 // process and call site is logged, so the unified log shows which missing features clients reach.
 #define NM_V2_NOTE_UNSUPPORTED(detail)                                                               \
@@ -29750,9 +29762,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         _scheduledPresentTokens.clear();
     }
     if (wrc != NM_V2_OK) {
-        nm_v2_oslog_err("CB complete error wrc=%d fence=%llu draws=%u dispatches=%u err=%s",
-                        wrc, (unsigned long long)_fenceValue, _diagDrawCount, _diagDispatchCount,
-                        _error.localizedDescription.UTF8String ?: "");
+        static std::atomic<uint32_t> sCompleteErrors{0};
+        if (nm_v2_log_repeated(sCompleteErrors)) {
+            nm_v2_oslog_err("CB complete error wrc=%d fence=%llu draws=%u dispatches=%u err=%s",
+                            wrc, (unsigned long long)_fenceValue, _diagDrawCount, _diagDispatchCount,
+                            _error.localizedDescription.UTF8String ?: "");
+        }
         nm_v2_diag_logf("CB complete error wrc=%d fence=%llu draws=%u dispatches=%u err=%s",
                         wrc, (unsigned long long)_fenceValue, _diagDrawCount, _diagDispatchCount,
                         _error.localizedDescription.UTF8String ?: "");
@@ -30390,9 +30405,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         if (commitRc != NM_V2_OK) {
             char errBuf[512];
             const char *detail = nm_v2_fetch_dev_err(st->_dev, errBuf, sizeof(errBuf));
-            nm_v2_oslog_err("submit #%llu rc=%d draws=%u dispatches=%u segs=%lu detail=%s",
-                            (unsigned long long)subNo, commitRc,
-                            _diagDrawCount, _diagDispatchCount, (unsigned long)segs.count, detail);
+            static std::atomic<uint32_t> sSubmitErrors{0};
+            if (nm_v2_log_repeated(sSubmitErrors)) {
+                nm_v2_oslog_err("submit #%llu rc=%d draws=%u dispatches=%u segs=%lu detail=%s",
+                                (unsigned long long)subNo, commitRc,
+                                _diagDrawCount, _diagDispatchCount, (unsigned long)segs.count, detail);
+            }
             nm_v2_diag_logf("submit #%llu rc=%d fence=%llu draws=%u dispatches=%u segs=%lu detail=%s",
                             (unsigned long long)subNo, commitRc, (unsigned long long)submittedFence,
                             _diagDrawCount, _diagDispatchCount, (unsigned long)segs.count, detail);
@@ -51103,6 +51121,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         return nil;
     }
     if (![computeFunction isKindOfClass:[NMV2Function class]]) {
+        nm_v2_note_nil_compute_pso(nil, computeFunction ? class_getName(object_getClass(computeFunction)) : "nil function", nil);
         nm_v2_diag_logf("newComputePipelineState -> nil (foreign fn class=%s)",
                         computeFunction ? class_getName(object_getClass(computeFunction)) : "nil");
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid compute function");
@@ -51135,6 +51154,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                            preloadedLibraries, NO,
                                            globalAddrBufferMask,
                                            uboSpecCount, uboSpecSlots, uboSpecOffsets, uboSpecValues)) {
+            nm_v2_note_nil_compute_pso(fn->_name, "specialized compile", error ? *error : nil);
             nm_v2_diag_logf("newComputePipelineState -> nil (spec/linked compile failed fn=%s err=%s)",
                             fn->_name.UTF8String ?: "",
                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -51145,6 +51165,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         // P0-2: Always route through @synchronized(fn) inside nm_v2_compile_air_function (fast-path
         // returns immediately if already compiled) to avoid unsynchronized reads of _ir3Bytecode/ivars.
         if (!nm_v2_compile_air_function(st, fn, nil, linkedFunctions, error, preloadedLibraries)) {
+            nm_v2_note_nil_compute_pso(fn->_name, "compile", error ? *error : nil);
             nm_v2_diag_logf("newComputePipelineState -> nil (compile failed fn=%s err=%s)",
                             fn->_name.UTF8String ?: "",
                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -51164,6 +51185,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 #endif
     // Contract 7 strict honesty: NEVER succeed with token_id == 0 / missing IR3 bytecode (#179.4).
     if (!fn->_ir3Bytecode || fn->_ir3Bytecode.length == 0) {
+        nm_v2_note_nil_compute_pso(fn->_name, "no bytecode", nil);
         nm_v2_diag_logf("newComputePipelineState -> nil (no ir3 bytecode fn=%s)",
                         fn->_name.UTF8String ?: "");
         if (error) {
