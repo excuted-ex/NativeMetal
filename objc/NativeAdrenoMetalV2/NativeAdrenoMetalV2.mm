@@ -48719,6 +48719,16 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
     return [NSData dataWithBytes:bytes length:len];
 }
 
+// Which entry point got library data that is empty or shorter than a header, from which file, and which image called.
+// MetalPerformanceShaders aborts the camera service after such a load, with an intact file on disk.
+static void nm_v2_note_short_library_data(const char *entry, size_t length, NSString *file, const void *caller) {
+    Dl_info info{};
+    const char *image = (caller && dladdr(caller, &info) && info.dli_fname) ? info.dli_fname : "?";
+    const char *slash = strrchr(image, '/');
+    nm_v2_oslog_err("short library data: %s length=%zu file=%s caller=%s", entry, length,
+                    file.lastPathComponent.UTF8String ?: "-", slash ? slash + 1 : image);
+}
+
 - (id<MTLLibrary>)_newLibraryFromMetallibNSData:(NSData *)data error:(NSError **)error {
     if (!data || data.length < 4) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"empty or invalid metallib data");
@@ -48787,6 +48797,10 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
     const void *mappedPtr = nullptr;
     size_t mappedSize = 0u;
     dispatch_data_t mapped = dispatch_data_create_map(data, &mappedPtr, &mappedSize);
+    if (!mapped || !mappedPtr || mappedSize < 4u) {
+        nm_v2_note_short_library_data(mapped ? "newLibraryWithData" : "newLibraryWithData (map failed)",
+                                      dispatch_data_get_size(data), nil, __builtin_return_address(0));
+    }
     if (mapped && mappedPtr && mappedSize >= 4u) {
         NSData *compact = nm_v2_extract_air_mtlb_data((const uint8_t *)mappedPtr, mappedSize, nil);
         mapped = nil;
@@ -48855,6 +48869,10 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
         data = nm_v2_mmap_read_file(url.path.UTF8String);
         if (data && error) *error = nil;
     }
+    if (data.length < 4u) {
+        nm_v2_note_short_library_data(data ? "newLibraryWithURL" : "newLibraryWithURL (unreadable)", data.length, url.path,
+                                      __builtin_return_address(0));
+    }
     if (!data) return nil;
     return [self _newLibraryFromMetallibNSData:data error:error];
 }
@@ -48868,6 +48886,10 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
     if (!data) {
         data = nm_v2_mmap_read_file(filepath.UTF8String);
         if (data && error) *error = nil;
+    }
+    if (data.length < 4u) {
+        nm_v2_note_short_library_data(data ? "newLibraryWithFile" : "newLibraryWithFile (unreadable)", data.length, filepath,
+                                      __builtin_return_address(0));
     }
     if (!data) return nil;
     return [self _newLibraryFromMetallibNSData:data error:error];
