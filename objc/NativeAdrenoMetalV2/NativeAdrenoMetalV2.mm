@@ -1515,16 +1515,6 @@ static inline void nm_v2_init_swizzle_from_channels(MTLTextureSwizzleChannels ch
     out[3] = nm_v2_map_tex_swizzle(ch.alpha, NM_A740_SWIZ_ALPHA);
 }
 
-// The A740 2-plane descriptor returns (Cr, Y, Cb, 1). Formats 540 / 543 are read as (Y, Cb, Cr, 1), so rotate the
-// colour channels the caller's swizzle selects (the CSC shader does the same with `.gbr`).
-static inline void nm_v2_apply_raw_ycbcr_swizzle(uint8_t swiz[4]) {
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        if (swiz[i] == NM_A740_SWIZ_RED) swiz[i] = NM_A740_SWIZ_GREEN;
-        else if (swiz[i] == NM_A740_SWIZ_GREEN) swiz[i] = NM_A740_SWIZ_BLUE;
-        else if (swiz[i] == NM_A740_SWIZ_BLUE) swiz[i] = NM_A740_SWIZ_RED;
-    }
-}
-
 static inline NSUInteger nm_v2_total_slices_for_desc(MTLTextureDescriptor *desc) {
     if (!desc) return 1;
     const NSUInteger arr = desc.arrayLength ? desc.arrayLength : 1;
@@ -46541,8 +46531,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     // for exact BT.601/BT.709/BT.2020 GPU YCbCr->RGB conversion.
     // 540 / 543 (private 8-bit / 10-bit two-plane 4:2:0): the iOS camera stack reads '420v' / '420f' and
     // 'x420' / 'xf20' surfaces through them. Unlike 500..505 no YCbCr -> RGB conversion is applied (inferred:
-    // the callers copy and scale between two such surfaces), which the A740 2-plane descriptor provides after a
-    // channel rotation. Bind it directly; writable usages stay unsupported.
+    // the callers copy and scale between two such surfaces). The A740 2-plane descriptor returns (Cr, Y, Cb, 1), the
+    // order VideoToolbox expects: VTMTSComputeFunction applies `.gbra` itself. Bind it without a channel rotation;
+    // writable usages stay unsupported.
     const BOOL rawBiPlanarYCbCr =
         ((rawMtlFmt == 540u && (ycbcrFmt == NM_FMT_YCBCR_420V || ycbcrFmt == NM_FMT_YCBCR_420F)) ||
          (rawMtlFmt == 543u && ycbcrFmt == NM_FMT_YCBCR_P010));
@@ -47435,7 +47426,6 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                 tex->_nonNativeScanout = (!nativeSize && !nm_v2_is_window_server_proc());
             }
             nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
-            if (rawBiPlanarYCbCr) nm_v2_apply_raw_ycbcr_swizzle(tex->_swizzle);
             if (bindBiPlanarYCbCr && rawMtlFmt >= 500u && rawMtlFmt <= 505u) {
                 return nm_v2_wrap_ycbcr_rgb_texture((id<MTLDevice>)self, st, desc, iosurface, ycbcrFmt, tex);
             }
@@ -48071,7 +48061,6 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     if (tex->_xr10FP16) {
         nm_v2_apply_xr10_alpha_swizzle(desc.pixelFormat, desc.swizzle, tex->_swizzle);
     }
-    if (rawBiPlanarYCbCr) nm_v2_apply_raw_ycbcr_swizzle(tex->_swizzle);
     if (bindBiPlanarYCbCr && rawMtlFmt >= 500u && rawMtlFmt <= 505u) {
         return nm_v2_wrap_ycbcr_rgb_texture((id<MTLDevice>)self, st, desc, iosurface, ycbcrFmt, tex);
     }
