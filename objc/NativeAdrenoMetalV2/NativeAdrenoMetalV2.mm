@@ -1515,6 +1515,16 @@ static inline void nm_v2_init_swizzle_from_channels(MTLTextureSwizzleChannels ch
     out[3] = nm_v2_map_tex_swizzle(ch.alpha, NM_A740_SWIZ_ALPHA);
 }
 
+// The A740 2-plane descriptor returns (Cr, Y, Cb, 1). Formats 540 / 543 are read as (Y, Cb, Cr, 1), so rotate the
+// colour channels the caller's swizzle selects (the CSC shader does the same with `.gbr`).
+static inline void nm_v2_apply_raw_ycbcr_swizzle(uint8_t swiz[4]) {
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (swiz[i] == NM_A740_SWIZ_RED) swiz[i] = NM_A740_SWIZ_GREEN;
+        else if (swiz[i] == NM_A740_SWIZ_GREEN) swiz[i] = NM_A740_SWIZ_BLUE;
+        else if (swiz[i] == NM_A740_SWIZ_BLUE) swiz[i] = NM_A740_SWIZ_RED;
+    }
+}
+
 static inline NSUInteger nm_v2_total_slices_for_desc(MTLTextureDescriptor *desc) {
     if (!desc) return 1;
     const NSUInteger arr = desc.arrayLength ? desc.arrayLength : 1;
@@ -46486,9 +46496,17 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     // single-plane R8/RG8 views (which AVFoundation/CoreAnimation also use on '420v'/'420f' IOSurfaces).
     // Formats 500..505 are wrapped by v546 nm_v2_wrap_ycbcr_rgb_texture() on both macOS and iOS
     // for exact BT.601/BT.709/BT.2020 GPU YCbCr->RGB conversion.
+    // 540 / 543 (private 8-bit / 10-bit two-plane 4:2:0): the iOS camera stack reads '420v' / '420f' and
+    // 'x420' / 'xf20' surfaces through them. Unlike 500..505 no YCbCr -> RGB conversion is applied (inferred:
+    // the callers copy and scale between two such surfaces), which the A740 2-plane descriptor provides after a
+    // channel rotation. Bind it directly; writable usages stay unsupported.
+    const BOOL rawBiPlanarYCbCr =
+        ((rawMtlFmt == 540u && (ycbcrFmt == NM_FMT_YCBCR_420V || ycbcrFmt == NM_FMT_YCBCR_420F)) ||
+         (rawMtlFmt == 543u && ycbcrFmt == NM_FMT_YCBCR_P010));
     const BOOL bindBiPlanarYCbCr =
         (ycbcrFmt != NM_FMT_NONE) &&
-        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
+        (rawBiPlanarYCbCr ||
+         rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
     if (bindBiPlanarYCbCr) {
         // Pure-GPU Mesa Turnip-standard 2-plane YCbCr -> BGRA8Unorm CSC (zero CPU pixel conversion):
         // keep supportsYCBCRFormats/supportsExtendedYUVFormats == NO and reject writable usages so
@@ -46501,8 +46519,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             return nil;
         }
 #if !NM_V2_HAS_AIR_COMPILER
-        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "ycbcr_csc_unsupported", desc, ycbcrFmt, -1);
-        return nil;
+        if (!rawBiPlanarYCbCr) {
+            nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "ycbcr_csc_unsupported", desc, ycbcrFmt, -1);
+            return nil;
+        }
 #endif
     }
 
@@ -46724,7 +46744,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             st->_diagShadowImportAttempts.fetch_add(1ULL, std::memory_order_relaxed);
             st->_diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
         }
-        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_unsupported_fmt_or_dims", desc, fmt, -1);
+        // For the private two-plane formats rc carries the surface FourCC, which decides whether it can be bound.
+        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_unsupported_fmt_or_dims", desc, fmt,
+                          (rawMtlFmt >= 540u && rawMtlFmt <= 545u) ? (int32_t)surfFourCC : -1);
         return nil;
     }
     size_t p0LastRowBytes = bpr;
@@ -47273,7 +47295,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             // Preserve macOS 500..505 cached RGBA16F/RGBA8 wrapper (nm_v2_wrap_ycbcr_rgb_texture)
             // which drains WindowServer's _rtSubmitExecutor before CSC and caches by surfId;
             // keep upstream Turnip CSC for MTLPixelFormatInvalid (iOS 27 camera/CoreVideo).
-            if (bindBiPlanarYCbCr && !(rawMtlFmt >= 500u && rawMtlFmt <= 505u)) {
+            if (bindBiPlanarYCbCr && !rawBiPlanarYCbCr && !(rawMtlFmt >= 500u && rawMtlFmt <= 505u)) {
                 const uint64_t logicalBpr = ((uint64_t)desc.width * 4ULL + 63ULL) & ~63ULL;
                 const uint64_t alignedLogH = ((uint64_t)desc.height + 3ULL) & ~3ULL;
                 const uint64_t logicalBytes = logicalBpr * alignedLogH;
@@ -47370,6 +47392,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                 tex->_nonNativeScanout = (!nativeSize && !nm_v2_is_window_server_proc());
             }
             nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+            if (rawBiPlanarYCbCr) nm_v2_apply_raw_ycbcr_swizzle(tex->_swizzle);
             if (bindBiPlanarYCbCr && rawMtlFmt >= 500u && rawMtlFmt <= 505u) {
                 return nm_v2_wrap_ycbcr_rgb_texture((id<MTLDevice>)self, st, desc, iosurface, ycbcrFmt, tex);
             }
@@ -47911,7 +47934,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     }
 
 #if NM_V2_HAS_AIR_COMPILER
-    if (bindBiPlanarYCbCr && !(rawMtlFmt >= 500u && rawMtlFmt <= 505u)) {
+    if (bindBiPlanarYCbCr && !rawBiPlanarYCbCr && !(rawMtlFmt >= 500u && rawMtlFmt <= 505u)) {
         const uint64_t logicalBpr = ((uint64_t)desc.width * 4ULL + 63ULL) & ~63ULL;
         const uint64_t alignedLogH = ((uint64_t)desc.height + 3ULL) & ~3ULL;
         const uint64_t logicalBytes = logicalBpr * alignedLogH;
@@ -48005,6 +48028,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     if (tex->_xr10FP16) {
         nm_v2_apply_xr10_alpha_swizzle(desc.pixelFormat, desc.swizzle, tex->_swizzle);
     }
+    if (rawBiPlanarYCbCr) nm_v2_apply_raw_ycbcr_swizzle(tex->_swizzle);
     if (bindBiPlanarYCbCr && rawMtlFmt >= 500u && rawMtlFmt <= 505u) {
         return nm_v2_wrap_ycbcr_rgb_texture((id<MTLDevice>)self, st, desc, iosurface, ycbcrFmt, tex);
     }
