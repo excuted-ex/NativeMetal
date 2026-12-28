@@ -38181,6 +38181,31 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
         return;
     }
+    if (!indirectBuf) {
+        const MTLSize g = threadgroupsPerGrid, l = threadsPerThreadgroup;
+        const BOOL empty = !g.width || !g.height || !g.depth || !l.width || !l.height || !l.depth;
+        // The emitter refuses these sizes, and with them the whole command buffer.
+        const BOOL tooLarge = l.width > 1024u || l.height > 1024u || l.depth > 64u ||
+                              (!empty && l.width * l.height * l.depth > 1024u);
+        if (empty || tooLarge) {
+            static std::atomic<uint32_t> sLogged{0u};
+            if (sLogged.fetch_add(1u, std::memory_order_relaxed) < 24u) {
+                const char *fn = (_pipeline->_function && _pipeline->_function->_name)
+                    ? _pipeline->_function->_name.UTF8String : "<unnamed>";
+                nm_v2_oslog_err("dispatch %s fn=%s grid=%lux%lux%lu tpg=%lux%lux%lu threads=%lux%lux%lu tex0=%lux%lu/%lu tex1=%lux%lu/%lu",
+                                empty ? "empty, skipped" : "too large", fn,
+                                (unsigned long)g.width, (unsigned long)g.height, (unsigned long)g.depth,
+                                (unsigned long)l.width, (unsigned long)l.height, (unsigned long)l.depth,
+                                (unsigned long)nonUniformThreads.width, (unsigned long)nonUniformThreads.height,
+                                (unsigned long)nonUniformThreads.depth,
+                                (unsigned long)_boundTextures[0].width, (unsigned long)_boundTextures[0].height,
+                                (unsigned long)_boundTextures[0].pixelFormat,
+                                (unsigned long)_boundTextures[1].width, (unsigned long)_boundTextures[1].height,
+                                (unsigned long)_boundTextures[1].pixelFormat);
+            }
+        }
+        if (empty) return; // no work, as in dispatchThreads:
+    }
     static const uint32_t sCsMaxPerCb = []() -> uint32_t {
         const char *e = getenv("NATIVE_METAL_CS_MAX_PER_CB");
         return (e && e[0] != '\0') ? (uint32_t)strtoul(e, nullptr, 10) : 0u;
