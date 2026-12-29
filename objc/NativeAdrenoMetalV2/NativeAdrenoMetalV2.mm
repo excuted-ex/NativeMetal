@@ -3298,6 +3298,42 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
 static void nm_v2_ws_register_queue(id queue);
 static void nm_v2_ws_drain_pending_submits(void);
 
+#if !TARGET_OS_OSX
+// iOS backboardd renders on "com.apple.coreanimation.display.primary", not on the main thread, and has no
+// CAWindowServerDisplay to hook, so the WindowServer offload in -commitAndWaitUntilSubmitted never runs there and
+// every command buffer is planned, emitted and submitted on the display thread.
+// Experiment, off by default: while /private/var/tmp/nm_ws_async exists, a command buffer that writes no IOSurface goes
+// to the queue's submit thread. The buffers of a frame that write the scanout surface stay synchronous, and the queue
+// keeps its order, so the swap still follows the submission of everything the frame needs.
+// While /private/var/tmp/nm_ws_stat exists, the counts are logged every 5 s. Both files are looked up once a second.
+struct NMV2WsIosCommitStats {
+    std::atomic<uint64_t> calls{0}, async{0}, surface{0}, held{0}, checkedNs{0}, loggedNs{0};
+    std::atomic<bool> asyncOn{false};
+};
+static NMV2WsIosCommitStats gNmWsIosCommit;
+static bool nm_v2_ws_ios_async_on(void) {
+    NMV2WsIosCommitStats &g = gNmWsIosCommit;
+    g.calls.fetch_add(1u, std::memory_order_relaxed);
+    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t prev = g.checkedNs.load(std::memory_order_relaxed);
+    if (nowNs - prev >= 1000000000ULL &&
+        g.checkedNs.compare_exchange_strong(prev, nowNs, std::memory_order_relaxed)) {
+        g.asyncOn.store(access("/private/var/tmp/nm_ws_async", F_OK) == 0, std::memory_order_relaxed);
+        const uint64_t logged = g.loggedNs.load(std::memory_order_relaxed);
+        if (nowNs - logged >= 5000000000ULL && access("/private/var/tmp/nm_ws_stat", F_OK) == 0) {
+            g.loggedNs.store(nowNs, std::memory_order_relaxed);
+            os_log(OS_LOG_DEFAULT, "nmv2-ws: on=%d calls=%llu async=%llu surface=%llu held=%llu",
+                   g.asyncOn.load(std::memory_order_relaxed) ? 1 : 0,
+                   (unsigned long long)g.calls.load(std::memory_order_relaxed),
+                   (unsigned long long)g.async.load(std::memory_order_relaxed),
+                   (unsigned long long)g.surface.load(std::memory_order_relaxed),
+                   (unsigned long long)g.held.load(std::memory_order_relaxed));
+        }
+    }
+    return g.asyncOn.load(std::memory_order_relaxed);
+}
+#endif
+
 __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
     if (!nm_v2_is_compositor_name(getprogname())) return;
 
@@ -31634,6 +31670,25 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             }
         }
     }
+#if !TARGET_OS_OSX
+    if (_queue && isWs && !sWsSyncCaw && _queue->_rtSubmitExecutor != nullptr && _hasGpuCommands) {
+        const bool on = nm_v2_ws_ios_async_on();
+        BOOL surface = NO, held = NO;
+        NMV2_LOCK(self) {
+            surface = _hasExternalIosurfaceWrite || _hasDirectCaptureWrite;
+            held = _presentedDrawables.count != 0 || _hasEventWaits || _curBatchShadowSyncs.count != 0 ||
+                   _committedShadowWriteRoots.count != 0 || _error != nil;
+        }
+        if (surface) gNmWsIosCommit.surface.fetch_add(1u, std::memory_order_relaxed);
+        else if (held) gNmWsIosCommit.held.fetch_add(1u, std::memory_order_relaxed);
+        else if (on) {
+            gNmWsIosCommit.async.fetch_add(1u, std::memory_order_relaxed);
+            [_queue _commitBuffer:self preferInline:NO];
+            nm_v2_cpuprof_on_commit();
+            return ([self status] != MTLCommandBufferStatusError);
+        }
+    }
+#endif
     if (_queue) {
         if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
             gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
