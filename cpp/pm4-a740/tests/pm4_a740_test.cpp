@@ -16093,10 +16093,9 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
 int main(int argc, char **argv) {
     // These tests were written with the GMEM clear-UBWC route off; the test of that route turns it on through its override.
     setenv("NATIVE_METAL_ENABLE_A740_GMEM_CLEAR_UBWC", "0", 0);
-    // The Adreno 740 packet checks below expect the A2D clears, which stay in use for formats the resolve
-    // engine cannot clear, and cover the short present submission.
-    setenv("NM_A740_DISABLE", "generic-clear", 0);
-    setenv("NM_A740_ENABLE", "short-present", 0);
+    // Cover every opt-in Adreno 740 path except the generic clear: the A740 packet checks below expect the
+    // A2D clears, which stay in use for formats the resolve engine cannot clear.
+    setenv("NM_A740_ENABLE", "subpass-fence+vsc+vsc-indirect+vsc-fb+vsc-empty-skip+sds+short-present+gmem-full", 0);
     test_standalone_scanout();
     if (argc == 2 && !std::strcmp(argv[1], "--scanout-only")) return 0;
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
