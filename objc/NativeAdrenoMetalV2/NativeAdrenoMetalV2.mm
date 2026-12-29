@@ -3418,24 +3418,45 @@ static bool nm_v2_ws_ios_async_on(void) {
     return g.asyncOn.load(std::memory_order_relaxed);
 }
 #endif
+static void nm_v2_apply_env_list(char *list, int overwrite) {
+    char *save = nullptr;
+    for (char *entry = strtok_r(list, ",\n", &save); entry; entry = strtok_r(nullptr, ",\n", &save)) {
+        char *value = strchr(entry, ':');
+        if (!value) continue;
+        *value++ = '\0';
+        if (strncmp(entry, "NATIVE_METAL_", 13) == 0 || strncmp(entry, "NM_", 3) == 0) setenv(entry, value, overwrite);
+    }
+}
+
 // Boot argument nm-env=NAME:VALUE[,NAME:VALUE...] sets NATIVE_METAL_* / NM_* switches for processes
 // that cannot receive environment variables. Values already in the environment win.
 __attribute__((constructor(101))) static void nm_v2_init_env_from_bootargs(void) {
+    char list[1024] = {};
+#if !TARGET_OS_OSX
+    // For measurements: the compositor also reads the same list from /private/var/tmp/nm_env when it starts, and
+    // that list wins, so two settings can be compared by restarting backboardd instead of the phone.
+    if (strcmp(getprogname(), "backboardd") == 0) {
+        const int fd = open("/private/var/tmp/nm_env", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd >= 0) {
+            const ssize_t got = read(fd, list, sizeof(list) - 1);
+            close(fd);
+            if (got > 0) {
+                list[got] = '\0';
+                os_log(OS_LOG_DEFAULT, "nmv2-env: file %{public}s", list);
+                nm_v2_apply_env_list(list, 1);
+            }
+        }
+    }
+#endif
     char args[2048] = {};
     size_t sz = sizeof(args) - 1;
     if (sysctlbyname("kern.bootargs", args, &sz, nullptr, 0) != 0) return;
     const char *tok = nm_v2_bootarg_token(args, "nm-env=");
     if (!tok) return;
-    char list[1024] = {};
     tok += strlen("nm-env=");
+    memset(list, 0, sizeof(list));
     for (size_t i = 0; i + 1 < sizeof(list) && tok[i] && tok[i] != ' ' && tok[i] != '\t'; ++i) list[i] = tok[i];
-    char *save = nullptr;
-    for (char *entry = strtok_r(list, ",", &save); entry; entry = strtok_r(nullptr, ",", &save)) {
-        char *value = strchr(entry, ':');
-        if (!value) continue;
-        *value++ = '\0';
-        if (strncmp(entry, "NATIVE_METAL_", 13) == 0 || strncmp(entry, "NM_", 3) == 0) setenv(entry, value, 0);
-    }
+    nm_v2_apply_env_list(list, 0);
 }
 
 __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
