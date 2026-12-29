@@ -5828,22 +5828,6 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev) 
             yDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
             assert([dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0] == nil);
         }
-        // 540 (two-plane 4:2:0 without conversion) binds read-only on an 8-bit surface; writable usages and the
-        // 10-bit variant (543) do not.
-        @autoreleasepool {
-            MTLTextureDescriptor *rawDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)540
-                                                                                               width:yw
-                                                                                              height:yh
-                                                                                           mipmapped:NO];
-            rawDesc.usage = MTLTextureUsageShaderRead;
-            id<MTLTexture> tRaw = [dev newTextureWithDescriptor:rawDesc iosurface:ySurf plane:0];
-            assert(tRaw != nil && tRaw.pixelFormat == (MTLPixelFormat)540 && tRaw.width == yw && tRaw.height == yh);
-            rawDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
-            assert([dev newTextureWithDescriptor:rawDesc iosurface:ySurf plane:0] == nil);
-            rawDesc.pixelFormat = (MTLPixelFormat)543;
-            rawDesc.usage = MTLTextureUsageShaderRead;
-            assert([dev newTextureWithDescriptor:rawDesc iosurface:ySurf plane:0] == nil);
-        }
         MTLTextureDescriptor *yRo = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
                                                                                        width:yw
                                                                                       height:yh

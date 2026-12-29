@@ -3135,6 +3135,29 @@ private:
         return make_bindless_handle(stage_desc_set(), p.desc_slot);
     }
 
+    // The width of the texture a slot holds, compared with 0. `name` is the intrinsic, for textures whose type the pointer does not carry.
+    nir_def *tex_slot_is_empty(const std::string &name, const PointerRef &p) {
+        uint32_t tex_dim = p.tex_dim;
+        bool is_array = p.tex_array;
+        if (p.kind == PtrKind::GlobalAddr || p.is_promoted_tp_argbuf) parse_tex_dim_from_intrinsic(name, tex_dim, is_array);
+        const enum glsl_sampler_dim dim = tex_dim_to_glsl(tex_dim);
+        nir_tex_instr *tex = nir_tex_instr_create(b_.shader, opts_.bindless ? 2u : 1u);
+        tex->op = nir_texop_txs;
+        tex->sampler_dim = (opts_.single_sample && dim == GLSL_SAMPLER_DIM_MS) ? GLSL_SAMPLER_DIM_2D : dim;
+        tex->is_array = is_array;
+        tex->dest_type = nir_type_uint32;
+        unsigned si = 0;
+        if (opts_.bindless) {
+            tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(p));
+        } else {
+            tex->texture_index = p.metal_index;
+        }
+        tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0));
+        nir_def_init(&tex->instr, &tex->def, nir_tex_instr_dest_size(tex), 32);
+        nir_builder_instr_insert(&b_, &tex->instr);
+        return nir_ieq_imm(&b_, nir_channel(&b_, &tex->def, 0), 0);
+    }
+
     // Adreno A6xx/A7xx `stib.b.typed` ignores NIR `image_store` src[4] (`lod`) and always writes
     // the descriptor's base mip level. For non-zero/dynamic lod writes on a direct bindless
     // texture, index into the runtime-populated per-mip descriptor table at slots 232..247.
@@ -8124,12 +8147,20 @@ private:
         if (starts_with(name, "air.is_null_texture_")) {
             // B1-P0.4: Check null_tex_cond BEFORE recursing into Selected leaves so 3-way texture
             // PHIs (T0, T1, null) properly report true when null!
+            // A texture argument the encoder left unbound is null too, which only its descriptor tells: an empty
+            // slot has width 0 (Turnip's null image descriptor is all zeroes, tu_descriptor_set.cc write_image_descriptor).
             auto eval_tex_is_null = [&](auto &self, const PointerRef &tp) -> nir_def * {
-                if (tp.null_tex_cond) return tp.null_tex_cond;
+                nir_def *known = tp.null_tex_cond;
+                nir_def *slot = nullptr;
                 if (tp.kind == PtrKind::Selected && tp.sel_cond && tp.sel_true && tp.sel_false) {
-                    return nir_bcsel(&b_, tp.sel_cond, self(self, *tp.sel_true), self(self, *tp.sel_false));
+                    slot = nir_bcsel(&b_, tp.sel_cond, self(self, *tp.sel_true), self(self, *tp.sel_false));
+                } else if (!tp.is_null_tex && (tp.kind == PtrKind::Texture || tp.kind == PtrKind::GlobalAddr)) {
+                    slot = tex_slot_is_empty(name, tp);
+                } else if (!known) {
+                    known = nir_imm_bool(&b_, tp.is_null_tex || tp.kind == PtrKind::Invalid || tp.kind == PtrKind::PredicatedOff);
                 }
-                return nir_imm_bool(&b_, tp.is_null_tex || tp.kind == PtrKind::Invalid || tp.kind == PtrKind::PredicatedOff);
+                if (!known || !slot) return known ? known : slot;
+                return nir_ior(&b_, known, slot);
             };
             if (!args.empty() && args[0].is_ptr) {
                 out.ssa = eval_tex_is_null(eval_tex_is_null, args[0].ptr);
@@ -12206,6 +12237,23 @@ private:
                 ++alloca_state.mutations;
             }
         };
+        // Offset of a load or store within the object that a chain starts from. The start can be a parameter of an inlined
+        // function whose argument already points into the object, at a constant or run-time offset. The offset within a
+        // resource array has to be known: every element has its own descriptor slot.
+        auto trace_chain = [&](uint32_t start_vid, uint32_t fallback_pointee_tid, uint64_t &out_bo, bool &out_is_const,
+                               uint32_t &out_root_vid) {
+            trace_const_ptr_chain(fn, start_vid, fallback_pointee_tid, out_bo, out_is_const, out_root_vid);
+            if (!out_is_const) return;
+            auto it = an.ptr_templates.find(out_root_vid);
+            if (it == an.ptr_templates.end()) return;
+            uint64_t start = 0u;
+            if (it->second.byte_offset) {
+                if (eval_const_u64(it->second.byte_offset, start)) out_bo += start;
+                else out_is_const = false;
+            } else if (it->second.is_resource_array_ptr) {
+                out_is_const = false;
+            }
+        };
         std::unordered_set<uint32_t> known_alloca_roots;
         std::unordered_set<uint32_t> known_argbuf_roots;
         for (const auto &[vid, pr] : an.ptr_templates) {
@@ -12460,7 +12508,7 @@ private:
                         uint64_t dst_bo = 0u;
                         bool is_const_off = false;
                         uint32_t root_vid = 0u;
-                        trace_const_ptr_chain(fn, dst_vid, 0u, dst_bo, is_const_off, root_vid);
+                        trace_chain(dst_vid, 0u, dst_bo, is_const_off, root_vid);
                         const bool exact_off = is_const_off && (known_alloca_roots.count(root_vid) != 0u);
 
                         for (const auto &dp : dst_bases) {
@@ -12527,8 +12575,8 @@ private:
                                 uint64_t dst_bo = 0u, src_bo = 0u;
                                 bool dst_const = false, src_const = false;
                                 uint32_t dst_root = 0u, src_root = 0u;
-                                trace_const_ptr_chain(fn, inst.operands[0], 0u, dst_bo, dst_const, dst_root);
-                                trace_const_ptr_chain(fn, inst.operands[1], 0u, src_bo, src_const, src_root);
+                                trace_chain(inst.operands[0], 0u, dst_bo, dst_const, dst_root);
+                                trace_chain(inst.operands[1], 0u, src_bo, src_const, src_root);
                                 const bool dst_exact = dst_const && (known_alloca_roots.count(dst_root) != 0u);
                                 for (const auto &dp : dst_bases) {
                                     if (dp.kind != PtrKind::LocalAlloca) continue;
@@ -12729,7 +12777,7 @@ private:
                                 uint64_t load_bo = 0u;
                                 bool is_const_off = false;
                                 uint32_t root_vid = 0u;
-                                trace_const_ptr_chain(fn, inst.operands[0], 0u, load_bo, is_const_off, root_vid);
+                                trace_chain(inst.operands[0], 0u, load_bo, is_const_off, root_vid);
                                 const bool exact_off = is_const_off && (known_alloca_roots.count(root_vid) != 0u);
                                 for (const auto &base_p : src_bases) {
                                     if (base_p.kind != PtrKind::LocalAlloca) continue;
@@ -12871,7 +12919,7 @@ private:
                         uint64_t load_bo = 0u;
                         bool is_const_off = false;
                         uint32_t root_vid = 0u;
-                        trace_const_ptr_chain(fn, inst.operands[0], 0u, load_bo, is_const_off, root_vid);
+                        trace_chain(inst.operands[0], 0u, load_bo, is_const_off, root_vid);
                         const bool exact_alloca_off = is_const_off && (known_alloca_roots.count(root_vid) != 0u);
                         for (const auto &base_p : src_bases) {
                             if (base_p.kind == PtrKind::BufferArray) {
@@ -12952,7 +13000,7 @@ private:
                                 bool ab_const = is_const_off;
                                 uint32_t ab_root = root_vid;
                                 if (!ab_const && base_p.pointee_tid != 0u) {
-                                    trace_const_ptr_chain(fn, inst.operands[0], base_p.pointee_tid, ab_bo, ab_const, ab_root);
+                                    trace_chain(inst.operands[0], base_p.pointee_tid, ab_bo, ab_const, ab_root);
                                 }
                                 const bool ab_exact = ab_const && (known_argbuf_roots.count(ab_root) != 0u);
                                 bool matched_any_ab = false;
@@ -13036,7 +13084,7 @@ private:
                                     bool ab_const = is_const_off;
                                     uint32_t ab_root = root_vid;
                                     if (!ab_const && base_p.pointee_tid != 0u) {
-                                        trace_const_ptr_chain(fn, inst.operands[0], base_p.pointee_tid, ab_bo, ab_const, ab_root);
+                                        trace_chain(inst.operands[0], base_p.pointee_tid, ab_bo, ab_const, ab_root);
                                     }
                                     if (ab_const && ab_bo <= 0xFFFFu &&
                                         an.ptr_templates.count(ab_root) != 0u &&

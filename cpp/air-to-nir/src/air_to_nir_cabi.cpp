@@ -77,14 +77,15 @@ constexpr const char *kRevisionV34AliasRtNoPre =
 constexpr const char *kRevisionV34NoAliasRtNoPre =
     "air-to-nir-v34t2c-a750r3-up67-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
+// Appended to nm_air_compiler_source_tag(), which carries the version.
 constexpr const char *kRevisionAliasRtPre =
-    "air-to-nir-v39-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "-a750r3-up67-aliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionNoAliasRtPre =
-    "air-to-nir-v39-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "-a750r3-up67-noaliasrt-preimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionAliasRtNoPre =
-    "air-to-nir-v39-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "-a750r3-up67-aliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 constexpr const char *kRevisionNoAliasRtNoPre =
-    "air-to-nir-v39-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+    "-a750r3-up67-noaliasrt-nopreimm-ldga-ldgk-ubo19-earlypre-t2clamp-ibf32-mipw+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
     if (s.empty()) {
@@ -155,7 +156,7 @@ std::string json_escape_ident(const std::string &s) {
 // reads: MTLB slice SHA-256, function name, semantic flags, local size and FC bytes. No paths or
 // other host data. Requests with linked/stitched/VFT functions are skipped (a manifest cannot
 // reproduce them).
-[[maybe_unused]] void maybe_log_fc_harvest(const NmAirCompileRequest *req,
+void maybe_log_fc_harvest(const NmAirCompileRequest *req,
                           const nm::air::MtlbArchive &arc,
                           const std::string &fn_name) {
     const char *log_path = std::getenv("NM_AIR_HARVEST_FC_LOG");
@@ -440,12 +441,25 @@ void nm_air_compiler_destroy(NmAirCompiler *compiler) {
     std::free(compiler);
 }
 
+void nm_air_set_retry_instruction_limit(uint32_t instructions) {
+    nm::air::set_retry_instruction_limit(instructions);
+}
+
 int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
     if (!compiler) return 0;
 #ifdef NM_AIR_HAS_MESA
     return compiler->ir3 != nullptr ? 1 : 0;
 #else
     return 0;
+#endif
+}
+
+const char *nm_air_compiler_source_tag(void) {
+#define NM_AIR_VERSION "air-to-nir-v126" // raise it with every change of the generated code
+#ifdef NM_AIR_BUILD_ID
+    return NM_AIR_VERSION "-b" NM_AIR_BUILD_ID;
+#else
+    return NM_AIR_VERSION;
 #endif
 }
 
@@ -618,7 +632,7 @@ const char *nm_air_compiler_revision(void) {
         // v123: bump past both upstream PR#137 (v122) and local v536 (v122) so unified upstream
         // + Mesa ir3 passes (dedup-preamble, fuse-reduce, opt-hoist-simplify-imul) never collide
         // with pre-merge disk caches.
-        std::string tag = "air-to-nir-v124-tpcap" + std::to_string(fstpcap) +
+        std::string tag = std::string(nm_air_compiler_source_tag()) + "-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
@@ -700,8 +714,7 @@ const char *nm_air_compiler_revision(void) {
         if (early_preamble_disabled()) tag += "-noep";
         if (a740_early_preamble_enabled() && !early_preamble_disabled()) tag += "-a740ep";
         if (a740_preamble_consts_enabled() && !no_pre) tag += "-a740pre";
-        const size_t pos = base.find("-a750r3");
-        return (pos != std::string::npos) ? (tag + base.substr(pos)) : (tag + "-" + base);
+        return tag + base;
     }();
     return sRev.c_str();
 }
@@ -2729,6 +2742,18 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         return NM_AIR_ERR_OUT_OF_MEMORY;
     }
 
+    if (std::getenv("NM_AIR_HARVEST_FC_LOG") && req->metallib_bytes && req->metallib_size > 0 &&
+        !lopts.binning_pass && req->global_addr_buffer_mask == 0u && req->ubo_spec_count == 0u) {
+        std::unique_ptr<NmAirMtlbIndex> owned;
+        const NmAirMtlbIndex *index =
+            nm::air::resolve_mtlb_index(req->metallib_index, req->metallib_bytes, req->metallib_size, owned);
+        if (index) {
+            const bool named = req->function_name && req->function_name[0] != '\0';
+            maybe_log_fc_harvest(req, index->arc,
+                                 named ? req->function_name
+                                       : (index->arc.functions.size() == 1 ? index->arc.functions[0].name : ""));
+        }
+    }
     return NM_AIR_OK;
 }
 
