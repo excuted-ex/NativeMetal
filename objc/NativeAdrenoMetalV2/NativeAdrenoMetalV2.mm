@@ -10150,6 +10150,18 @@ nmv2_ios_root_unlocked:
     // Zero-fill entire shadow BO so padding bytes `[rowCopyBytes, shadowBpr)` never expose stale RAM.
     memset(boInfo.cpu_ptr, 0, (size_t)shadowAllocBytes);
 
+    // Resolve a deferred VM-object identity once, while the root is still `Creating`. Left
+    // deferred, `nm_v2_phys_ranges_overlap` repeats `mach_vm_region_recurse` for every (live
+    // shadow root, host range) pair on every commit, since it keeps the result on its stack only.
+    // The root retains the IOSurface, so the mapping and its identity hold for the root's
+    // lifetime. A failed query leaves the range deferred.
+    uint64_t shadowVmObjId = 0ULL;
+    uint64_t shadowVmObjOff = 0ULL;
+    const BOOL resolvedShadowVmObj =
+        physRange.vmObjectId == 0ULL && !physRange.vmObjQueried &&
+        nm_v2_query_vm_object_identity(physRange.cpuBaseAddr, physRange.byteExtent,
+                                       &shadowVmObjId, &shadowVmObjOff);
+
     BOOL closingOrFaultRace = NO;
     [_shadowCond lock];
     if (_shadowClosing || [self _hasFaultedDirectRangeOverlappingLocked:physRange]) {
@@ -10159,6 +10171,11 @@ nmv2_ios_root_unlocked:
         { const uint32_t _nmShadowCnt = (uint32_t)_liveShadowRoots.count; _liveShadowRootCount.store(_nmShadowCnt, std::memory_order_release); if (_backendBox) { os_unfair_lock_lock(&_backendBox->_didModifyFastLock); _backendBox->_liveShadowRootCount.store(_nmShadowCnt, std::memory_order_release); os_unfair_lock_unlock(&_backendBox->_didModifyFastLock); } }
     } else {
         placeholder->_res = boInfo;
+        if (resolvedShadowVmObj) {
+            placeholder->_physRange.vmObjectId = shadowVmObjId;
+            placeholder->_physRange.vmObjectOffset = shadowVmObjOff;
+            placeholder->_physRange.vmObjQueried = 1u;
+        }
         placeholder->_refCount = 1u;
         placeholder->_state = NMV2IoSurfaceShadowRootStateActive;
         placeholder->_shadowHasValidData = NO;
