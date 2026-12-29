@@ -23132,6 +23132,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                        sAirCacheSeedHits.load(std::memory_order_relaxed),
                        sAirCacheColdMisses.load(std::memory_order_relaxed),
                        cacheDir ? cacheDir : "none");
+                os_log(nm_v2_os_log(), "nmv2-air-time q=%u hit_ms=%llu cold_ms=%llu", q,
+                       (unsigned long long)(sAirCacheHitNs.load(std::memory_order_relaxed) / 1000000u),
+                       (unsigned long long)(sAirCacheColdNs.load(std::memory_order_relaxed) / 1000000u));
             }
         }
         if (!cacheHit) {
