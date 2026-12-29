@@ -36,6 +36,14 @@ bool preamble_consts_disabled() {
     return sDisabled;
 }
 
+// The recorded Mesa patches work around QCTDD11168486 (a draw loses its constants when ldc.k in an early
+// preamble reaches c256, Mesa c6032750c902) and keep alias.tex out of predicated blocks (Mesa 84f090168c2e).
+#ifdef FD_HAS_EP_LDC_K_SYNC_QUIRK
+constexpr bool kA740ErrataFixed = true;
+#else
+constexpr bool kA740ErrataFixed = false;
+#endif
+
 bool early_preamble_disabled() {
     static const bool sDisabled = []() {
         const char *e = std::getenv("NM_AIR_DISABLE_EARLY_PREAMBLE");
@@ -47,9 +55,21 @@ bool early_preamble_disabled() {
 bool a740_early_preamble_enabled() {
     static const bool sEnabled = []() {
         const char *e = std::getenv("NM_AIR_A740_EARLY_PREAMBLE");
-        return e && e[0] != '\0' && e[0] != '0';
+        if (e && e[0] != '\0') return e[0] != '0';
+        return kA740ErrataFixed;
     }();
     return sEnabled;
+}
+
+// Turnip predicates short branches on every a7xx (ir3_compiler.c:321). Adreno 750 showed corruption and a
+// hang with it (v276), so there it stays opt-in.
+bool predication_enabled(uint32_t chip_id) {
+    static const int sOverride = []() {
+        const char *e = std::getenv("NM_AIR_ENABLE_PREDICATION");
+        return (e && e[0] != '\0') ? (e[0] != '0' ? 1 : 0) : -1;
+    }();
+    if (sOverride >= 0) return sOverride != 0;
+    return chip_id == NM_AIR_CHIP_ADRENO_740 && kA740ErrataFixed;
 }
 
 bool a740_preamble_consts_enabled() {
@@ -155,7 +175,7 @@ std::string json_escape_ident(const std::string &s) {
 // reads: MTLB slice SHA-256, function name, semantic flags, local size and FC bytes. No paths or
 // other host data. Requests with linked/stitched/VFT functions are skipped (a manifest cannot
 // reproduce them).
-[[maybe_unused]] void maybe_log_fc_harvest(const NmAirCompileRequest *req,
+void maybe_log_fc_harvest(const NmAirCompileRequest *req,
                           const nm::air::MtlbArchive &arc,
                           const std::string &fn_name) {
     const char *log_path = std::getenv("NM_AIR_HARVEST_FC_LOG");
@@ -294,9 +314,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
     } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&
                (!a740_early_preamble_enabled() || early_preamble_disabled())) {
-        // On Adreno 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
-        // unless opted in via NM_AIR_A740_EARLY_PREAMBLE=1 (HW-VSC culled draws trigger the A740
-        // early-preamble HW erratum). Both dev_info and dev_info_gfx inherit this setting.
+        // Turnip uses early preambles on Adreno 740 (freedreno_devices.py:803). They need the
+        // QCTDD11168486 workaround; NM_AIR_A740_EARLY_PREAMBLE=0/1 overrides. Both dev_info and
+        // dev_info_gfx inherit this setting.
         ctx->dev_info.props.has_early_preamble = false;
     }
     ctx->dev_info_gfx = ctx->dev_info;
@@ -391,11 +411,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
                 ctx->ir3_nosalu->delay_slots.cat3_src2_read = 0;
             }
         }
-        // Keep hardware predt/predf predication disabled by default on A750 (v276 verified
-        // 0% FPS gain on 3DMark WLE/SNL plus top-half white corruption & hang on SNL); allow
-        // opt-in testing via NM_AIR_ENABLE_PREDICATION=1.
-        const char *en_pred = std::getenv("NM_AIR_ENABLE_PREDICATION");
-        if (!en_pred || en_pred[0] == '\0' || en_pred[0] == '0') {
+        if (!predication_enabled(chip_id)) {
             ctx->ir3->has_predication = false;
             ctx->ir3_safe->has_predication = false;
             if (ctx->ir3_gfx) ctx->ir3_gfx->has_predication = false;
@@ -446,6 +462,14 @@ int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
     return compiler->ir3 != nullptr ? 1 : 0;
 #else
     return 0;
+#endif
+}
+
+const char *nm_air_compiler_source_tag(void) {
+#ifdef NM_AIR_BUILD_ID
+    return "air-to-nir-v124-b" NM_AIR_BUILD_ID;
+#else
+    return "air-to-nir-v124";
 #endif
 }
 
@@ -618,7 +642,7 @@ const char *nm_air_compiler_revision(void) {
         // v123: bump past both upstream PR#137 (v122) and local v536 (v122) so unified upstream
         // + Mesa ir3 passes (dedup-preamble, fuse-reduce, opt-hoist-simplify-imul) never collide
         // with pre-merge disk caches.
-        std::string tag = "air-to-nir-v124-tpcap" + std::to_string(fstpcap) +
+        std::string tag = std::string(nm_air_compiler_source_tag()) + "-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (env_off("NM_IR3_DEDUP_PREAMBLE")) tag += "-nodeduppre";
@@ -700,6 +724,8 @@ const char *nm_air_compiler_revision(void) {
         if (early_preamble_disabled()) tag += "-noep";
         if (a740_early_preamble_enabled() && !early_preamble_disabled()) tag += "-a740ep";
         if (a740_preamble_consts_enabled() && !no_pre) tag += "-a740pre";
+        if (predication_enabled(NM_AIR_CHIP_ADRENO_740)) tag += "-a740pred";
+        if (predication_enabled(NM_AIR_CHIP_ADRENO_750)) tag += "-a750pred";
         const size_t pos = base.find("-a750r3");
         return (pos != std::string::npos) ? (tag + base.substr(pos)) : (tag + "-" + base);
     }();
@@ -2729,6 +2755,18 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         return NM_AIR_ERR_OUT_OF_MEMORY;
     }
 
+    if (std::getenv("NM_AIR_HARVEST_FC_LOG") && req->metallib_bytes && req->metallib_size > 0 &&
+        !lopts.binning_pass && req->global_addr_buffer_mask == 0u && req->ubo_spec_count == 0u) {
+        std::unique_ptr<NmAirMtlbIndex> owned;
+        const NmAirMtlbIndex *index =
+            nm::air::resolve_mtlb_index(req->metallib_index, req->metallib_bytes, req->metallib_size, owned);
+        if (index) {
+            const bool named = req->function_name && req->function_name[0] != '\0';
+            maybe_log_fc_harvest(req, index->arc,
+                                 named ? req->function_name
+                                       : (index->arc.functions.size() == 1 ? index->arc.functions[0].name : ""));
+        }
+    }
     return NM_AIR_OK;
 }
 
