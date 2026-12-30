@@ -16102,7 +16102,7 @@ int main(int argc, char **argv) {
     // The Adreno 740 packet checks below expect the A2D clears, which stay in use for formats the resolve
     // engine cannot clear, and cover the short present submission.
     setenv("NM_A740_DISABLE", "generic-clear", 0);
-    setenv("NM_A740_ENABLE", "short-present", 0);
+    setenv("NM_A740_ENABLE", "short-present+vsc+subpass-fence", 0);
     test_standalone_scanout();
     if (argc == 2 && !std::strcmp(argv[1], "--scanout-only")) return 0;
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;

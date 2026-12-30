@@ -12206,7 +12206,11 @@ int32_t nm_pm4_a740_build_bin_preamble(uint32_t chip_id, uint32_t *words, uint32
 
 int nm_pm4_a740_feature_enabled(const char *feature) {
     if (feature_listed("NM_A740_DISABLE", feature)) return 0;
-    return std::strcmp(feature, "short-present") != 0 || feature_listed("NM_A740_ENABLE", feature);
+    // With vsc and subpass-fence on, switching applications quickly locks up the whole phone (Xiaomi 13).
+    for (const char *off : {"short-present", "vsc", "subpass-fence"}) {
+        if (std::strcmp(feature, off) == 0) return feature_listed("NM_A740_ENABLE", feature);
+    }
+    return 1;
 }
 
 void nm_pm4_a740_set_a740_prefer_sysmem_1x_override(int state) {

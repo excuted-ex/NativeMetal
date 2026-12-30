@@ -272,7 +272,8 @@ void nm_pm4_a740_set_a740_3d_sysmem_1x_override(int state);
 void nm_pm4_a740_set_a740_prefer_sysmem_1x_override(int state);
 /* Hardware paths of Adreno 740. Those that Turnip enables by default are on here as well:
  * generic-clear, subpass-fence, vsc, vsc-empty-skip, sds, vsc-indirect, vsc-fb, gmem-full (this one on
- * Adreno 750 too). short-present has no Turnip counterpart and is off. NM_A740_DISABLE and NM_A740_ENABLE take
+ * Adreno 750 too), except vsc and subpass-fence: with these two on a phone locks up. short-present has no
+ * Turnip counterpart and is off. NM_A740_DISABLE and NM_A740_ENABLE take
  * "all" or a '+'-separated list; NM_A740_DISABLE wins. */
 int nm_pm4_a740_feature_enabled(const char *feature);
 

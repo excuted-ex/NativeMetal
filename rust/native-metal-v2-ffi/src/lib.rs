@@ -12270,10 +12270,8 @@ fn batch_commit_impl(
                 // The emitter bins only when it receives a VSC BO.
                 static A740_VSC_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let vsc_chip_ok = is_a750
-                    || !*A740_VSC_DISABLED.get_or_init(|| {
-                        std::env::var("NM_A740_DISABLE")
-                            .is_ok_and(|v| v == "all" || v.split('+').any(|f| f == "vsc"))
-                    });
+                    || !*A740_VSC_DISABLED
+                        .get_or_init(|| unsafe { nm_pm4_a740_feature_enabled(c"vsc".as_ptr()) == 0 });
                 if !vsc_disabled && vsc_chip_ok {
                     let has_rp = opt_prepared.as_ref().map_or_else(
                         || taken_plan.pass_count() > 0,
