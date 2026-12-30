@@ -187,7 +187,7 @@ extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
                                                     uint32_t maxWords,
                                                     uint32_t *outWordCount);
 extern "C" void nm_v2_host_test_set_ws_proc_override(int mode);
-extern "C" void nm_v2_host_test_set_ios_display_ubwc(int on);
+extern "C" void nm_v2_host_test_set_rotated_image_ubwc(int on);
 extern "C" void nm_v2_host_test_set_ubwc_mode_override(int mode);
 extern "C" BOOL nm_v2_host_test_texture_ws_ubwc_candidate(id<MTLTexture> tex, uint8_t *outPairRetries);
 extern "C" BOOL nm_v2_host_test_texture_gpu_rot_stats(id<MTLTexture> tex,
@@ -6497,22 +6497,11 @@ static void test_ubwc_rotation_eviction_ubw0_unpair_and_repromotion(id<MTLDevice
 
 // The display surfaces of iOS: the upright wrapper moves to its companion although its pass follows other work of the command buffer,
 // a rotated wrapper writes the same companion, and the upright one goes on with it.
-static void test_ios_display_surface_shares_companion_across_rotation(id<MTLDevice> dev) {
-    NmV2Device *rawDev = nm_v2_host_test_raw_device(dev);
+static void test_rotated_image_is_compressed(id<MTLDevice> dev) {
     struct RestoreGuard {
-        NmV2Device *d;
-        ~RestoreGuard() {
-            nm_v2_host_test_set_ios_display_ubwc(0);
-            nm_v2_host_test_set_dpu_ubwc_mode(d, 0);
-            nm_v2_host_test_set_ubwc_mode_override(-1);
-            nm_v2_host_test_set_ws_proc_override(-1);
-        }
-    } guard{rawDev};
-    nm_v2_host_test_set_ws_proc_override(1);
-    nm_v2_host_test_set_ubwc_mode_override(2);
-    assert(nm_v2_host_test_set_dpu_ubwc_mode(rawDev, 2) == NM_V2_OK);
+        ~RestoreGuard() { nm_v2_host_test_set_rotated_image_ubwc(0); }
+    } guard;
     id<MTLCommandQueue> q = [dev newCommandQueue];
-
     MTLTextureDescriptor *upright = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                        width:640 height:1024 mipmapped:NO];
     upright.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
@@ -6520,82 +6509,37 @@ static void test_ios_display_surface_shares_companion_across_rotation(id<MTLDevi
     MTLTextureDescriptor *turned = [upright copy];
     turned.width = 1024;
     turned.height = 640;
-    MTLTextureDescriptor *scratchDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                           width:256 height:256 mipmapped:NO];
-    scratchDesc.usage = MTLTextureUsageRenderTarget;
-    scratchDesc.storageMode = MTLStorageModePrivate;
-
-    // A command buffer with another pass before the one of the display.
-    void (^twoPasses)(id<MTLTexture>, MTLLoadAction) = ^(id<MTLTexture> target, MTLLoadAction load) {
-        id<MTLCommandBuffer> cb = [q commandBuffer];
-        id<MTLTexture> scratch = [dev newTextureWithDescriptor:scratchDesc];
-        for (int pass = 0; pass < 2; ++pass) {
-            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-            rpd.colorAttachments[0].texture = pass ? target : scratch;
-            rpd.colorAttachments[0].loadAction = pass ? load : MTLLoadActionClear;
-            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
-            assert(enc != nil);
-            [enc endEncoding];
+    uint8_t rotMode = 0;
+    BOOL logInit = YES;
+    uint32_t initBlits = 99;
+    for (int on = 0; on < 2; ++on) {
+        nm_v2_host_test_set_rotated_image_ubwc(on);
+        // The second round gets its image from the pool, whose flag plane is reset.
+        for (int round = 0; round < 2; ++round) {
+            IOSurfaceRef surf = create_test_swapchain_iosurface(640, 1024);
+            @autoreleasepool {
+                id<MTLTexture> side = [dev newTextureWithDescriptor:turned iosurface:surf plane:0];
+                assert(side != nil && side.width == 1024 && side.height == 640);
+                assert(nm_v2_host_test_texture_layout(side) == (on ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR));
+                assert(nm_v2_host_test_texture_gpu_rot_stats(side, &rotMode, &logInit, &initBlits, nullptr));
+                assert(rotMode != 0u && logInit == NO && initBlits == 0u);
+                // A load fills the image from the surface once.
+                run_single_pass(q, side, MTLLoadActionLoad);
+                run_single_pass(q, side, MTLLoadActionLoad);
+                assert(nm_v2_host_test_texture_gpu_rot_stats(side, &rotMode, &logInit, &initBlits, nullptr));
+                assert(logInit == YES && initBlits == 1u);
+                // The surface itself stays linear, and after a write of its upright wrapper the image is filled again.
+                id<MTLTexture> up = [dev newTextureWithDescriptor:upright iosurface:surf plane:0];
+                run_single_pass(q, up, MTLLoadActionClear);
+                assert(nm_v2_host_test_texture_layout(up) == NM_LAYOUT_LINEAR);
+                run_single_pass(q, side, MTLLoadActionLoad);
+                assert(nm_v2_host_test_texture_gpu_rot_stats(side, &rotMode, &logInit, &initBlits, nullptr));
+                assert(initBlits == 2u);
+            }
+            CFRelease(surf);
         }
-        [cb commit];
-        [cb waitUntilCompleted];
-        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
-    };
-
-    IOSurfaceRef surf = create_test_swapchain_iosurface(640, 1024);
-    @autoreleasepool {
-        // Off: work before the pass keeps the surface linear.
-        id<MTLTexture> up = [dev newTextureWithDescriptor:upright iosurface:surf plane:0];
-        twoPasses(up, MTLLoadActionLoad);
-        assert(nm_v2_host_test_texture_layout(up) == NM_LAYOUT_LINEAR);
-
-        nm_v2_host_test_set_ios_display_ubwc(1);
-        twoPasses(up, MTLLoadActionLoad);
-        assert(nm_v2_host_test_texture_layout(up) == NM_LAYOUT_UBWC_4);
-        uint32_t paired = 0, unpairs = 0;
-        assert(nm_v2_host_test_ubwc_mock_stats(rawDev, &paired, &unpairs, nullptr) == NM_V2_OK);
-        assert(paired == 1u);
-
-        id<MTLTexture> side = [dev newTextureWithDescriptor:turned iosurface:surf plane:0];
-        assert(side != nil);
-        assert(nm_v2_host_test_texture_layout(side) == NM_LAYOUT_UBWC_4);
-        uint8_t rotMode = 0;
-        BOOL logInit = YES;
-        uint32_t initBlits = 99;
-        assert(nm_v2_host_test_texture_gpu_rot_stats(side, &rotMode, &logInit, &initBlits, nullptr));
-        assert(rotMode != 0u && logInit == NO && initBlits == 0u);
-        twoPasses(side, MTLLoadActionLoad);
-        assert(nm_v2_host_test_texture_gpu_rot_stats(side, &rotMode, &logInit, &initBlits, nullptr));
-        assert(logInit == YES && initBlits == 1u);
-
-        // The companion is still the one the display shows, and the upright wrapper is still in it.
-        uint32_t pairedAfter = 0, unpairsAfter = 0;
-        assert(nm_v2_host_test_ubwc_mock_stats(rawDev, &pairedAfter, &unpairsAfter, nullptr) == NM_V2_OK);
-        assert(pairedAfter == 1u && unpairsAfter == unpairs);
-        CFTypeRef tag = IOSurfaceCopyValue(surf, CFSTR("Opd2404UbwcSurfId"));
-        assert(tag != nullptr);
-        CFRelease(tag);
-        twoPasses(up, MTLLoadActionLoad);
-        assert(nm_v2_host_test_texture_layout(up) == NM_LAYOUT_UBWC_4);
-        // Written by the upright wrapper since: the image of the rotated one is filled again.
-        twoPasses(side, MTLLoadActionLoad);
-        assert(nm_v2_host_test_texture_gpu_rot_stats(side, &rotMode, &logInit, &initBlits, nullptr));
-        assert(initBlits == 2u);
     }
-    CFRelease(surf);
-    // A surface that starts with a rotated wrapper: its image is compressed, and it counts as a user of the linear pages.
-    IOSurfaceRef lone = create_test_swapchain_iosurface(640, 1024);
-    @autoreleasepool {
-        id<MTLTexture> side = [dev newTextureWithDescriptor:turned iosurface:lone plane:0];
-        assert(nm_v2_host_test_texture_layout(side) == NM_LAYOUT_UBWC_4);
-        twoPasses(side, MTLLoadActionClear);
-        id<MTLTexture> up = [dev newTextureWithDescriptor:upright iosurface:lone plane:0];
-        twoPasses(up, MTLLoadActionLoad);
-        assert(nm_v2_host_test_texture_layout(up) == NM_LAYOUT_LINEAR);
-    }
-    CFRelease(lone);
-    printf("PASS: iOS display surface keeps one UBWC companion for the upright and the rotated wrapper\n");
+    printf("PASS: the image of a rotated display surface is compressed and refilled after an upright write\n");
 }
 
 static void test_gpu_rot_logical_init_on_first_load_vs_clear(id<MTLDevice> dev) {
@@ -8819,7 +8763,7 @@ int main() {
         NMV2_RUN_TEST(test_a740_scheduled_present_and_ios_feature_sets, dev);
         NMV2_RUN_TEST(test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63, dev);
         NMV2_RUN_TEST(test_ubwc_rotation_eviction_ubw0_unpair_and_repromotion, dev);
-        NMV2_RUN_TEST(test_ios_display_surface_shares_companion_across_rotation, dev);
+        NMV2_RUN_TEST(test_rotated_image_is_compressed, dev);
         NMV2_RUN_TEST(test_gpu_rot_logical_init_on_first_load_vs_clear, dev);
         NMV2_RUN_TEST(test_persistent_pso_disk_cache_sharded_and_metal_sandbox, dev);
         NMV2_RUN_TEST(test_display_cancelled_no_pool_purge_or_epoch_bump, dev);

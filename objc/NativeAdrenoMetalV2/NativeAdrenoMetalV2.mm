@@ -12779,7 +12779,6 @@ enum : uint32_t { kNMV2ChromaLeft = 1u, kNMV2ChromaTop = 2u, kNMV2ChromaBottom =
     NmV2ResourceInfo _gpuRotPhysView;  // Non-zero when rotated IOSurface uses GPU A2D rotation at present
     NMV2PhysRange _gpuRotPhysRange;    // Physical IOSurface range for _gpuRotPhysView (written only at present)
     uint8_t _gpuRotMode;               // 1=90, 2=180, 3=270 when backed by GPU-rotated IOSurface
-    BOOL _gpuRotPhysUbwc;              // _gpuRotPhysView is the UBWC companion of the surface, not its linear pages
     BOOL _gpuRotLogicalInitialized;    // YES once _res has been initialized (reverse-blit from _gpuRotPhysView or full overwrite/clear)
     uint32_t _surfaceWriterId;         // This wrapper in the table of surface writers, 0 until its first write
     uint32_t _diagGpuRotInitBlits;     // Count of inverse-rotation phys->logical init blits emitted for this wrapper
@@ -15625,29 +15624,16 @@ static inline BOOL nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Te
 }
 
 #if NM_V2_HOST_TEST
-static std::atomic<int> gNmV2TestIosDisplayUbwc{0};
-extern "C" void nm_v2_host_test_set_ios_display_ubwc(int on) { gNmV2TestIosDisplayUbwc.store(on, std::memory_order_release); }
+static std::atomic<int> gNmV2TestRotatedImageUbwc{0};
+extern "C" void nm_v2_host_test_set_rotated_image_ubwc(int on) { gNmV2TestRotatedImageUbwc.store(on, std::memory_order_release); }
 #endif
 // iOS turns the display by drawing into a private image of the interface (2400x1080) that is rotated into the upright surface when
 // the frame is presented. Every full-screen pass of a sideways frame reads and writes that image, so it is compressed.
 static inline BOOL nm_v2_rotated_image_ubwc(void) {
 #if NM_V2_HOST_TEST
-    return gNmV2TestIosDisplayUbwc.load(std::memory_order_acquire) != 0;
+    return gNmV2TestRotatedImageUbwc.load(std::memory_order_acquire) != 0;
 #elif TARGET_OS_IPHONE
     static const BOOL sOn = nm_pm4_a740_feature_enabled("rot-ubwc") != 0;
-    return sOn;
-#else
-    return NO;
-#endif
-}
-// The surfaces of the display are only written by the render server of iOS, and every encoded or running use of their linear pages is
-// counted (NMV2UbwcAnchorState). A surface without such a use can move to its companion while other work is in flight, and a rotated
-// wrapper writes the companion of the upright one instead of taking it away.
-static inline BOOL nm_v2_display_ubwc_in_flight(void) {
-#if NM_V2_HOST_TEST
-    return gNmV2TestIosDisplayUbwc.load(std::memory_order_acquire) != 0;
-#elif TARGET_OS_IPHONE
-    static const BOOL sOn = nm_pm4_a740_feature_enabled("display-ubwc") != 0;
     return sOn;
 #else
     return NO;
@@ -20050,7 +20036,6 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     view->_iosurfacePlane = _iosurfacePlane;
     view->_rotation = _rotation;
     view->_gpuRotMode = _gpuRotMode;
-    view->_gpuRotPhysUbwc = _gpuRotPhysUbwc;
     view->_iosurfaceShadowRoot = _iosurfaceShadowRoot;
     view->_plane1ShadowRoot = _plane1ShadowRoot;
     view->_ownsShadowRootRef = NO; // Parent texture strongly retained via _parentTexture owns the root refcount.
@@ -30280,8 +30265,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     NMV2_LOCK_RAW(baseTex->_purgeLock) {
         surf = baseTex->_iosurface;
         // A rotated wrapper draws into its own image; what it uses of the surface are the pages it is rotated into.
-        lay = (baseTex->_gpuRotMode != 0u)
-            ? (baseTex->_gpuRotPhysUbwc ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR) : baseTex->_layout;
+        lay = (baseTex->_gpuRotMode != 0u) ? NM_LAYOUT_LINEAR : baseTex->_layout;
     }
     if (!surf || lay == NM_LAYOUT_UBWC_4) return;
     const uint32_t anchorId = nm_v2_anchor_key_for_tex(baseTex);
@@ -33437,10 +33421,7 @@ static BOOL nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
 
     // Never run standalone sync copy on _ubwcPromoQueue ahead of intra-CB commands/events/writes
     // OR any earlier/in-flight predecessor CB on callerCb->_queue (strict Metal FIFO order).
-    // The render server of iOS has a frame in flight whenever something moves and its display pass follows other passes, so this
-    // kept every display surface linear. Its own uses of the surface are counted, see nm_v2_display_ubwc_in_flight.
-    const BOOL countedUses = isWs && supportsCompanionState && nm_v2_display_ubwc_in_flight();
-    if (callerCb && !countedUses) {
+    if (callerCb) {
         BOOL hasOrderDep = NO;
         NMV2CommandQueue *callerQ = nil;
         NMV2_LOCK(callerCb) {
@@ -33504,24 +33485,6 @@ static BOOL nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
         }
         if (cbKey != 0ULL && baseTex->_wsUbwcLastCbKey == cbKey) return NO;
         if (!nm_v2_is_tex_quiescent_for_ubwc_swap_locked(baseTex, anchorId)) {
-            static std::atomic<uint32_t> sBusyLog{0u};
-            const uint32_t busy = sBusyLog.fetch_add(1u, std::memory_order_relaxed);
-            if (countedUses && busy < 4096u && (busy & (busy + 1u)) == 0u) {
-                uint32_t uses = 0u, wrappers = 0u, child = 0u;
-                BOOL slot = NO;
-                auto &am = nm_v2_ubwc_anchor_map();
-                auto it = am.find(anchorId);
-                if (it != am.end()) {
-                    uses = it->second.activeCbRefs;
-                    wrappers = it->second.liveLinearWrapperCount;
-                    slot = it->second.rawSlotExposed;
-                }
-                NMV2_LOCK_RAW(baseTex->_purgeLock) { child = baseTex->_childViewPinCount; }
-                nm_v2_oslog_err("WS-UBWC %s busy n=%u sid=%u uses=%u wrappers=%u child=%u slot=%d/%d argbuf=%d",
-                                srcTag ? srcTag : "?", busy + 1u, (unsigned)anchorId, uses, wrappers, child, (int)slot,
-                                (int)baseTex->_rawSlotExposed.load(std::memory_order_acquire),
-                                (int)baseTex->_everBoundInArgBuf.load(std::memory_order_acquire));
-            }
             return NO;
         }
         if (anchorId != 0u) {
@@ -33560,7 +33523,7 @@ static BOOL nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
         NMV2_LOCK_RAW(gNmV2WsUbwcPromoteLock) {
             baseTex->_wsUbwcLastCbKey = cbKey;
             att = ++baseTex->_wsUbwcProbeAttempts;
-            if (att >= (countedUses ? 64u : 8u)) baseTex->_wsUbwcCandidate = NO;
+            if (att >= 8u) baseTex->_wsUbwcCandidate = NO;
         }
         if (nm_v2_trace_dpu_ios()) {
             fprintf(stderr, "DPU_PROBE sid=%u via=%s rc=%d attempt=%u\n",
@@ -33908,15 +33871,7 @@ static BOOL nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey, 
         }
     }
     if (!swapped) {
-        // Each try waits for a copy of the whole surface; a surface that keeps being used meanwhile stays linear.
-        uint8_t tries = 0u;
-        if (countedUses) {
-            NMV2_LOCK_RAW(gNmV2WsUbwcPromoteLock) {
-                baseTex->_wsUbwcLastCbKey = cbKey;
-                tries = (baseTex->_wsUbwcProbeAttempts = (uint8_t)std::min<uint32_t>(baseTex->_wsUbwcProbeAttempts + 16u, 255u));
-            }
-        }
-        rollbackNewComp(commitFailed || publishFailed || tries >= 64u);
+        rollbackNewComp(commitFailed || publishFailed);
         return NO;
     }
     if (nm_v2_trace_dpu_ios()) {
@@ -49549,42 +49504,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
 
     const BOOL rotWritable = (p0RotMode != 0u && !nm_v2_is_strict_ro_texture_usage(desc.usage));
     BOOL didUnpairKernelUbwc = NO;
-    // The upright wrapper of a display surface lives in the companion that the display shows. Rotate into the same pages: both
-    // wrappers then write one memory and the companion stays paired.
-    NMV2IoSurfaceRoot *rotCompRoot = nil;
-    NmA740Ubwc4Layout rotCompLayout{};
-    uint32_t rotCompId = 0u;
-    uint16_t rotCompFmt = fmt;
-    if (rotWritable && p0GpuRotEligible && nm_v2_display_ubwc_in_flight() && nm_v2_is_window_server_proc() &&
-        nm_v2_device_supports_ubwc_companion_state(st->_dev) != 0 &&
-        planeCount <= 1u && plane == 0u && headSlack == 0ULL && planeOffsetFromPage == 0ULL &&
-        (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB) &&
-        (size_t)((p0RotMode == 2u) ? desc.width : desc.height) == planeWidth &&
-        (size_t)((p0RotMode == 2u) ? desc.height : desc.width) == planeHeight &&
-        nm_a740_compute_ubwc4_layout((uint32_t)planeWidth, (uint32_t)planeHeight, fmt, 1u, 1u, 1u, &rotCompLayout) == NM_EMIT_OK) {
-        rotCompId = nm_v2_copy_ubwc_companion_id_locked(iosurface);
-        if (rotCompId != 0u && nm_v2_auth_ubwc_companion_id(surfId) == rotCompId) {
-            const uint16_t sibling = (fmt == NM_FMT_BGRA8_UNORM) ? NM_FMT_BGRA8_UNORM_SRGB : NM_FMT_BGRA8_UNORM;
-            for (const uint16_t tryFmt : {fmt, sibling}) {
-                IOSurfaceRef compSurf = nullptr;
-                rotCompRoot = [st _pinReadyUbwcCompanionRootForAnchorId:surfId
-                                                            companionId:rotCompId
-                                                            pixelFormat:tryFmt
-                                                                  width:(uint32_t)planeWidth
-                                                                 height:(uint32_t)planeHeight
-                                                            strideBytes:rotCompLayout.pixel_pitch
-                                                            minPinBytes:rotCompLayout.total_bo_bytes
-                                                        wantGpuReadOnly:NO
-                                                             outSurface:&compSurf];
-                if (compSurf) CFRelease(compSurf);
-                if (rotCompRoot) {
-                    rotCompFmt = tryFmt;
-                    break;
-                }
-            }
-        }
-    }
-    if (rotWritable && !rotCompRoot) {
+    if (rotWritable) {
         const uint32_t existingCompId = nm_v2_copy_ubwc_companion_id_locked(iosurface);
         BOOL hasUbwc4Tag = NO;
         CFTypeRef tVal = IOSurfaceCopyValue(iosurface, CFSTR("Opd2404Ubwc4"));
@@ -49628,8 +49548,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         const NSUInteger expPhysH = (p0RotMode == 1u || p0RotMode == 3u) ? desc.width : desc.height;
         if (expPhysW == planeWidth && expPhysH == planeHeight) {
             int32_t rootRc = NM_V2_OK;
-            NMV2IoSurfaceRoot *root = rotCompRoot;
-            if (!root) root = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
+            NMV2IoSurfaceRoot *root = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
                                                                iosurface:iosurface
                                                          pageAlignedBase:pageAlignedBase
                                                            totalPinBytes:totalPinBytes
@@ -49641,7 +49560,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                                                          wantGpuReadOnly:NO
                                                                    outRc:&rootRc
                                                         outAliasConflict:nullptr];
-            if (root && rotWritable && !rotCompRoot) {
+            if (root && rotWritable) {
                 nm_v2_unpair_ubwc_anchor_root(st->_dev, root);
                 didUnpairKernelUbwc = YES;
             }
@@ -49660,24 +49579,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                     }
                 }
                 NmV2ResourceInfo physView{};
-                NMV2PhysRange physRange = p0PhysRange;
-                int32_t pvRc = NM_V2_OK;
-                if (rotCompRoot) {
-                    pvRc = nm_v2_resource_create_view_with_layout(
-                        st->_dev, root->_res.token_id, root->_res.token_generation,
-                        root->_res.token_kind, root->_res.token_flags,
-                        NM_RES_EXTERNAL_IOSURFACE, NM_LAYOUT_UBWC_4, 0ULL, root->_res.size_bytes,
-                        rotCompFmt, (uint32_t)planeWidth, (uint32_t)planeHeight, rotCompLayout.pixel_pitch, &physView);
-                    physRange = nm_v2_make_phys_range(rotCompId, 0ULL, root->_pageAlignedBase, 0ULL,
-                                                      rotCompLayout.total_bo_bytes, NO);
-                } else {
-                    pvRc = nm_v2_resource_create_view(
-                        st->_dev, root->_res.token_id, root->_res.token_generation,
-                        root->_res.token_kind, root->_res.token_flags,
-                        NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, viewBytes,
-                        fmt, (uint32_t)planeWidth, (uint32_t)planeHeight,
-                        (uint32_t)bpr, &physView);
-                }
+                const int32_t pvRc = nm_v2_resource_create_view(
+                    st->_dev, root->_res.token_id, root->_res.token_generation,
+                    root->_res.token_kind, root->_res.token_flags,
+                    NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, viewBytes,
+                    fmt, (uint32_t)planeWidth, (uint32_t)planeHeight,
+                    (uint32_t)bpr, &physView);
                 if (pvRc == NM_V2_OK && physView.token_id != 0 &&
                     physView.gpu_va != 0ULL && (physView.gpu_va & 0x3FULL) == 0ULL) {
                     NmA740Ubwc4Layout logicalUbwc{};
@@ -49726,12 +49633,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                     if (logRc == NM_V2_OK && logicalRes.token_id != 0 && logicalRes.gpu_va != 0ULL) {
                         static std::atomic<uint32_t> sGpuRotLogCnt{0};
                         if (sGpuRotLogCnt.fetch_add(1u, std::memory_order_relaxed) < 8u) {
-                            nm_v2_diag_logf("rot_iosurf_gpu %lux%lu->%zux%zu bpr=%zu lbpr=%llu rot=%lu mode=%u fmt=%u pool=%d ubwc=%d/%d",
+                            nm_v2_diag_logf("rot_iosurf_gpu %lux%lu->%zux%zu bpr=%zu lbpr=%llu rot=%lu mode=%u fmt=%u pool=%d ubwc=%d",
                                             (unsigned long)desc.width, (unsigned long)desc.height,
                                             planeWidth, planeHeight, bpr,
                                             (unsigned long long)logicalBpr,
                                             (unsigned long)rawDescRot, (unsigned)p0RotMode,
-                                            (unsigned)fmt, fromPool ? 1 : 0, logicalIsUbwc ? 1 : 0, rotCompRoot ? 1 : 0);
+                                            (unsigned)fmt, fromPool ? 1 : 0, logicalIsUbwc ? 1 : 0);
                         }
                         st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
                         NMV2Texture *tex = [[NMV2Texture alloc] init];
@@ -49742,10 +49649,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                         tex->_ownedPoolAllocBytes = (logicalRes.size_bytes >= allocBytes)
                             ? logicalRes.size_bytes : allocBytes;
                         tex->_iosurfaceRoot = root;
-                        nm_v2_inherit_iosurface_root_vmobj(physRange, root);
+                        nm_v2_inherit_iosurface_root_vmobj(p0PhysRange, root);
                         tex->_gpuRotPhysView = physView;
-                        tex->_gpuRotPhysRange = physRange;
-                        tex->_gpuRotPhysUbwc = (rotCompRoot != nil);
+                        tex->_gpuRotPhysRange = p0PhysRange;
                         tex->_gpuRotMode = p0RotMode;
                         tex->_gpuRotLogicalInitialized = NO;
                         tex->_diagGpuRotInitBlits = 0u;
@@ -49754,7 +49660,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                         CFRetain(iosurface);
                         tex->_iosurface = iosurface;
                         tex->_hasIosurfaceBacking = YES;
-                        ctorAnchorGuard.commitToTex(tex, rotCompRoot == nil);
+                        ctorAnchorGuard.commitToTex(tex, YES);
                         tex->_iosurfacePlane = plane;
                         tex->_rotation = rawDescRot;
                         tex->_bytesPerRow = (NSUInteger)logicalBpr;
@@ -49772,11 +49678,6 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             }
             if (root) {
                 [st _releaseIoSurfaceRoot:root];
-            }
-            if (rotCompRoot) {
-                // The shadow path writes the linear pages, which the display does not show while the companion is paired.
-                nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "rot_companion_alloc_err", desc, fmt, rootRc);
-                return nil;
             }
         }
     }
