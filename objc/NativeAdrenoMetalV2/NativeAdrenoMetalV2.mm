@@ -51582,7 +51582,7 @@ struct NMV2MslMemCache {
     }
 };
 
-static NMV2MslMemCache &nm_v2_msl_mem_cache(void) {
+[[maybe_unused]] static NMV2MslMemCache &nm_v2_msl_mem_cache(void) {
     static NMV2MslMemCache *sCache = new NMV2MslMemCache();
     return *sCache;
 }
