@@ -8715,6 +8715,7 @@ int main() {
         NMV2_RUN_TEST(test_a740_scheduled_present_and_ios_feature_sets, dev);
         NMV2_RUN_TEST(test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63, dev);
         NMV2_RUN_TEST(test_ubwc_rotation_eviction_ubw0_unpair_and_repromotion, dev);
+        NMV2_RUN_TEST(test_ios_display_surface_shares_companion_across_rotation, dev);
         NMV2_RUN_TEST(test_gpu_rot_logical_init_on_first_load_vs_clear, dev);
         NMV2_RUN_TEST(test_persistent_pso_disk_cache_sharded_and_metal_sandbox, dev);
         NMV2_RUN_TEST(test_display_cancelled_no_pool_purge_or_epoch_bump, dev);
