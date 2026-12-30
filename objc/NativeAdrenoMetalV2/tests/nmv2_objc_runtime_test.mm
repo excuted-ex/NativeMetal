@@ -6566,6 +6566,27 @@ static void test_gpu_rot_logical_init_on_first_load_vs_clear(id<MTLDevice> dev) 
         assert(rots.size() == 1u && rots[0] == (uint32_t)ROTATE_90);
     }
 
+    // 2b. A write through another wrapper of the same surface makes the copy old: the next Load pass fills it again, once.
+    @autoreleasepool {
+        id<MTLTexture> tFirst = [dev newTextureWithDescriptor:rot90Desc iosurface:surf plane:0];
+        id<MTLTexture> tOther = [dev newTextureWithDescriptor:rot90Desc iosurface:surf plane:0];
+        assert(tFirst != nil && tOther != nil && tFirst != tOther);
+        uint8_t rotMode = 0;
+        BOOL logInit = NO;
+        uint32_t initBlits = 0;
+        run_single_pass(q, tFirst, MTLLoadActionLoad);
+        run_single_pass(q, tFirst, MTLLoadActionLoad);
+        assert(nm_v2_host_test_texture_gpu_rot_stats(tFirst, &rotMode, &logInit, &initBlits, nullptr));
+        assert(logInit == YES && initBlits == 1u);
+        run_single_pass(q, tOther, MTLLoadActionClear);
+        run_single_pass(q, tFirst, MTLLoadActionLoad);
+        assert(nm_v2_host_test_texture_gpu_rot_stats(tFirst, &rotMode, &logInit, &initBlits, nullptr));
+        assert(logInit == YES && initBlits == 2u);
+        run_single_pass(q, tFirst, MTLLoadActionLoad);
+        assert(nm_v2_host_test_texture_gpu_rot_stats(tFirst, &rotMode, &logInit, &initBlits, nullptr));
+        assert(initBlits == 2u);
+    }
+
     // 3. Verify exact inverse hardware rotation for rotMode == 3 (270 -> ROTATE_90) and
     //    rotMode == 2 (180 -> ROTATE_180) when MTLTextureDescriptor supports setRotation:.
     SEL setRotSel = sel_registerName("setRotation:");

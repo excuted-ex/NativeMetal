@@ -12779,6 +12779,7 @@ enum : uint32_t { kNMV2ChromaLeft = 1u, kNMV2ChromaTop = 2u, kNMV2ChromaBottom =
     NMV2PhysRange _gpuRotPhysRange;    // Physical IOSurface range for _gpuRotPhysView (written only at present)
     uint8_t _gpuRotMode;               // 1=90, 2=180, 3=270 when backed by GPU-rotated IOSurface
     BOOL _gpuRotLogicalInitialized;    // YES once _res has been initialized (reverse-blit from _gpuRotPhysView or full overwrite/clear)
+    uint32_t _surfaceWriterId;         // This wrapper in the table of surface writers, 0 until its first write
     uint32_t _diagGpuRotInitBlits;     // Count of inverse-rotation phys->logical init blits emitted for this wrapper
     NMV2IoSurfaceShadowRoot *_iosurfaceShadowRoot; // #510: non-nil when plane 0 is 64B-pitched shadow BO
     NMV2IoSurfaceShadowRoot *_plane1ShadowRoot;    // #510: non-nil when bi-planar plane 1 is shadow BO
@@ -14966,6 +14967,7 @@ struct NMV2PackedPlaneUse {
 - (void)configWithCommandBufferDescriptor:(MTLCommandBufferDescriptor *)descriptor;
 - (BOOL)_sealCurrentBatchSegment;
 - (void)_emitPendingGpuRotPresents;
+- (void)_refreshGpuRotCopy:(NMV2Texture *)rotRoot;
 - (BOOL)_recordCommandAccesses:(const std::vector<NMV2CmdPhysAccess> &)accesses
                     allowSplit:(BOOL)allowSplit
                    outDidSplit:(BOOL *)outDidSplit;
@@ -15208,6 +15210,8 @@ struct NMV2SingleSampleResolveCopy {
     BOOL _tier2HeapsBound;
     __unsafe_unretained NMV2RenderPipelineState *_lastVsBindlessPso;
     __unsafe_unretained NMV2RenderPipelineState *_lastFsBindlessPso;
+    uint32_t _vsShortUboMask;
+    uint32_t _fsShortUboMask;
     std::unique_ptr<NMV2BindlessRefStorage[]> _parallelBlRefs;
     uint32_t _vsBufMask;
     uint32_t _vsDirtyBufMask;
@@ -15597,6 +15601,38 @@ static inline NMV2Texture *nm_v2_texture_gpu_rot_root(__unsafe_unretained NMV2Te
     return nil;
 }
 
+// Which wrapper wrote an IOSurface last. A rotated wrapper keeps its own copy of the pixels (_res) and fills it from the surface once;
+// when another wrapper of the same surface (the upright one before and after a rotation, or a second rotated one) writes afterwards,
+// that copy is old and a load or a partial redraw would bring old pixels back. An entry is surface ID << 32 | writer; a surface that
+// shares its slot with another one only loses the information, it never gets a wrong one.
+static std::atomic<uint64_t> gNmV2SurfaceWriter[1024];
+static std::atomic<uint32_t> gNmV2SurfaceWriterNext{0u};
+static std::atomic<uint32_t> gNmV2GpuRotStaleCopies{0u};
+
+static inline void nm_v2_note_surface_writer(__unsafe_unretained NMV2Texture *tex) {
+    __unsafe_unretained NMV2Texture *base = tex;
+    for (uint32_t d = 0; base && base->_parentTexture && d < 16u; ++d) base = base->_parentTexture;
+    if (!base || !base->_iosurface) return;
+    uint32_t writer = __atomic_load_n(&base->_surfaceWriterId, __ATOMIC_RELAXED);
+    if (writer == 0u) {
+        uint32_t fresh = gNmV2SurfaceWriterNext.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (fresh == 0u) fresh = gNmV2SurfaceWriterNext.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        writer = __atomic_compare_exchange_n(&base->_surfaceWriterId, &writer, fresh, false,
+                                             __ATOMIC_RELAXED, __ATOMIC_RELAXED) ? fresh : writer;
+    }
+    const uint32_t surfaceId = IOSurfaceGetID(base->_iosurface);
+    gNmV2SurfaceWriter[surfaceId & 1023u].store(((uint64_t)surfaceId << 32) | writer, std::memory_order_relaxed);
+}
+
+// YES when another wrapper wrote the surface after this rotated one last did.
+static inline BOOL nm_v2_gpu_rot_copy_is_old(__unsafe_unretained NMV2Texture *rotRoot) {
+    if (!rotRoot || !rotRoot->_iosurface) return NO;
+    const uint32_t surfaceId = IOSurfaceGetID(rotRoot->_iosurface);
+    const uint64_t entry = gNmV2SurfaceWriter[surfaceId & 1023u].load(std::memory_order_relaxed);
+    if (entry == 0u || (uint32_t)(entry >> 32) != surfaceId) return NO;
+    return (uint32_t)entry != __atomic_load_n(&rotRoot->_surfaceWriterId, __ATOMIC_RELAXED);
+}
+
 #if NM_V2_HAS_AIR_COMPILER
 static uint8_t nm_v2_query_ycbcr_matrix(IOSurfaceRef iosurface, size_t width, size_t height) {
     if (iosurface) {
@@ -15933,6 +15969,7 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> 
                                                  const NmV2ResourceInfo *overridePlane1 = nullptr,
                                                  const NMV2PhysRange *overridePhys = nullptr) {
     if (!tex) return;
+    if (isWrite && (tex->_iosurface || tex->_parentTexture)) nm_v2_note_surface_writer(tex);
     const NmV2ResourceInfo &effRes = overrideRes ? *overrideRes : tex->_res;
     const NmV2ResourceInfo &effPlane1 = overridePlane1 ? *overridePlane1 : tex->_plane1Res;
     const NMV2PhysRange &effPhysRef = overridePhys ? *overridePhys : tex->_physRange;
@@ -22313,6 +22350,22 @@ static BOOL nm_v2_cb_has_unsatisfied_event_wait(NMV2CommandBuffer *cb) {
     return NO;
 }
 
+static inline uint64_t nm_v2_ubo_stage_cap(uint32_t declaredBytes) {
+    return declaredBytes ? std::min<uint64_t>(((uint64_t)declaredBytes + 15ULL) & ~15ULL, 262144ULL)
+                         : 262144ULL;
+}
+
+// The layout signature describes slots, not how much of an unaligned uniform ring
+// was copied. Check only truncated descriptors, against the last *emitted* stage.
+static inline bool nm_v2_short_ubo_grows(uint32_t mask, const uint32_t *have, const uint32_t *need) {
+    while (mask) {
+        const unsigned slot = __builtin_ctz(mask);
+        if (nm_v2_ubo_stage_cap(need[slot]) > nm_v2_ubo_stage_cap(have[slot])) return true;
+        mask &= mask - 1u;
+    }
+    return false;
+}
+
 // D2-P0.2 / #354 #1: Metal allows 4B/8B-aligned constant buffer offsets (e.g. QuartzCore/AppKit
 // sub-allocated uniform rings), while Adreno 740 bindless UBO descriptors require 16B alignment.
 // When `(va & 15) != 0` and the buffer is CPU-mapped, stage into a 16B-aligned CB data arena slice!
@@ -22340,10 +22393,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(NMV2CommandBuffer *cmdBuf,
     // Bound single UBO staging size: when shader AIR metadata declares an exact constant-struct
     // byte size (`air.buffer_size > 0`), stage only that exact range (16B-aligned) instead of
     // copying 256 KiB from a multi-MiB uniform ring buffer on every unaligned draw!
-    const uint64_t uboCapBytes =
-        (declaredUboBytes > 0u)
-            ? std::min<uint64_t>(((uint64_t)declaredUboBytes + 15ULL) & ~15ULL, 262144ULL)
-            : 262144ULL;
+    const uint64_t uboCapBytes = nm_v2_ubo_stage_cap(declaredUboBytes);
     const size_t copyBytes = (size_t)std::min<uint64_t>(sz, uboCapBytes);
     const size_t allocBytes = (copyBytes + 63u) & ~((size_t)63u);
     NMV2DeviceState *st = nm_v2_cb_device_state(cmdBuf);
@@ -31544,6 +31594,21 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
     }
 }
+// Has the copy of a rotated wrapper filled again when it is old. A copy with writes that this command buffer still has to rotate into
+// the surface is newer than the surface and stays.
+- (void)_refreshGpuRotCopy:(NMV2Texture *)rotRoot {
+    if (!rotRoot->_gpuRotLogicalInitialized || !nm_v2_gpu_rot_copy_is_old(rotRoot)) return;
+    NMV2_LOCK(self) {
+        if ([_pendingGpuRotPresentTextures containsObject:rotRoot]) return;
+    }
+    rotRoot->_gpuRotLogicalInitialized = NO;
+    const uint32_t n = gNmV2GpuRotStaleCopies.fetch_add(1u, std::memory_order_relaxed);
+    if (n < 4u || (n & (n + 1u)) == 0u) {
+        nm_v2_diag_logf("rot_copy_old n=%u surf=%u %lux%lu mode=%u", n + 1u, (unsigned)IOSurfaceGetID(rotRoot->_iosurface),
+                        (unsigned long)rotRoot->_desc.width, (unsigned long)rotRoot->_desc.height,
+                        (unsigned)rotRoot->_gpuRotMode);
+    }
+}
 - (void)_emitPendingGpuRotPresents {
     NSArray<NMV2Texture *> *rotTextures = nil;
     NMV2_LOCK(self) {
@@ -32831,6 +32896,7 @@ static BOOL nm_v2_init_gpu_rot_logical_from_phys(NMV2CommandBuffer *cb, NMV2Text
     }
     rotRoot->_gpuRotLogicalInitialized = YES;
     rotRoot->_diagGpuRotInitBlits += 1u;
+    nm_v2_note_surface_writer(rotRoot);  // the copy equals the surface now; the next write of another wrapper makes it old
     cb->_hasGpuCommands = YES;
     return YES;
 }
@@ -34911,6 +34977,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     for (int i = 0; i < 8; ++i) {
         if (colorTextures[i]) {
             NMV2Texture *rotRoot = nm_v2_texture_gpu_rot_root(colorTextures[i]);
+            if (rotRoot) [self _refreshGpuRotCopy:rotRoot];
             if (rotRoot && !rotRoot->_gpuRotLogicalInitialized) {
                 const BOOL fullCover =
                     (rp.render_width >= (uint32_t)rotRoot->_desc.width &&
@@ -34926,6 +34993,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         }
         if (resolveTextures[i]) {
             NMV2Texture *rotRoot = nm_v2_texture_gpu_rot_root(resolveTextures[i]);
+            if (rotRoot) [self _refreshGpuRotCopy:rotRoot];
             if (rotRoot && !rotRoot->_gpuRotLogicalInitialized) {
                 const BOOL fullCover =
                     (rp.render_width >= (uint32_t)rotRoot->_desc.width &&
@@ -35720,12 +35788,14 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         nm_v2_refresh_ycbcr_rgb_texture(s, _cmdBuf);
     }
     if (NMV2Texture *sRotRoot = nm_v2_texture_gpu_rot_root(s)) {
+        [_cmdBuf _refreshGpuRotCopy:sRotRoot];
         if (!sRotRoot->_gpuRotLogicalInitialized &&
             !nm_v2_init_gpu_rot_logical_from_phys(_cmdBuf, sRotRoot)) {
             return;
         }
     }
     if (NMV2Texture *dRotRoot = nm_v2_texture_gpu_rot_root(d)) {
+        [_cmdBuf _refreshGpuRotCopy:dRotRoot];
         if (!dRotRoot->_gpuRotLogicalInitialized) {
             const BOOL fullOverwrite = (destinationLevel == 0u && destinationSlice == 0u &&
                                         destinationOrigin.x == 0 && destinationOrigin.y == 0 &&
@@ -36598,6 +36668,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     }
     if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
     if (NMV2Texture *dRotRoot = nm_v2_texture_gpu_rot_root(d)) {
+        [_cmdBuf _refreshGpuRotCopy:dRotRoot];
         if (!dRotRoot->_gpuRotLogicalInitialized) {
             const BOOL fullOverwrite = (destinationLevel == 0u && destinationSlice == 0u &&
                                         destinationOrigin.x == 0 && destinationOrigin.y == 0 &&
@@ -37497,6 +37568,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     }
     if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
     if (NMV2Texture *sRotRoot = nm_v2_texture_gpu_rot_root(s)) {
+        [_cmdBuf _refreshGpuRotCopy:sRotRoot];
         if (!sRotRoot->_gpuRotLogicalInitialized &&
             !nm_v2_init_gpu_rot_logical_from_phys(_cmdBuf, sRotRoot)) {
             return;
@@ -38960,6 +39032,7 @@ static void nm_v2_trace_descriptor(uint32_t pass, const char *name, NMV2Texture 
         nm_v2_refresh_ycbcr_rgb_texture(t, _cmdBuf);
     }
     if (NMV2Texture *tRotRoot = nm_v2_texture_gpu_rot_root(t)) {
+        [_cmdBuf _refreshGpuRotCopy:tRotRoot];
         if (!tRotRoot->_gpuRotLogicalInitialized &&
             !nm_v2_init_gpu_rot_logical_from_phys(_cmdBuf, tRotRoot)) {
             return;
@@ -41154,6 +41227,7 @@ static void nm_v2_trace_descriptor(uint32_t pass, const char *name, NMV2Texture 
     // FB-fetch mask, or desc-set isolation actually differ from the last emitted stage PSO, or whose
     // shader reads a higher slot than the slice emitted for that PSO covers.
     if (!_hasEmittedVsBindless || !_lastVsBindlessPso ||
+        (_vsShortUboMask && nm_v2_short_ubo_grows(_vsShortUboMask, _lastVsBindlessPso->_vsUboSlotSizes, pso->_vsUboSlotSizes)) ||
         (_lastVsBindlessPso->_vsBindlessSig != pso->_vsBindlessSig && (
         _lastVsBindlessPso->_fsUsesDescSet1 != pso->_fsUsesDescSet1 ||
         _lastVsBindlessPso->_vsUsesArgbufSlots != pso->_vsUsesArgbufSlots ||
@@ -41187,6 +41261,7 @@ static void nm_v2_trace_descriptor(uint32_t pass, const char *name, NMV2Texture 
         _vsBindlessDirty = YES;
     }
     if (!_hasEmittedFsBindless || !_lastFsBindlessPso ||
+        (_fsShortUboMask && nm_v2_short_ubo_grows(_fsShortUboMask, _lastFsBindlessPso->_fsUboSlotSizes, pso->_fsUboSlotSizes)) ||
         (_lastFsBindlessPso->_fsBindlessSig != pso->_fsBindlessSig && (
         _lastFsBindlessPso->_fsUsesDescSet1 != pso->_fsUsesDescSet1 ||
         _lastFsBindlessPso->_fsUsesArgbufSlots != pso->_fsUsesArgbufSlots ||
@@ -42162,6 +42237,7 @@ static void nm_v2_trace_descriptor(uint32_t pass, const char *name, NMV2Texture 
         (nm_v2_disable_bindless_skip() || _fsBindlessDirty || !_hasEmittedFsBindless || ((_fsDirtyBufMask & fsReflBufMask) != 0u));
     BOOL preparedVsBindless = NO;
     BOOL preparedFsBindless = NO;
+    uint32_t shortUboMasks[2]{};
     if (needVsBindless || needFsBindless) {
         auto prepareStageBindless = [&](uint32_t bindlessSlot,
                                         BOOL usesArgbuf,
@@ -42423,10 +42499,11 @@ static void nm_v2_trace_descriptor(uint32_t pass, const char *name, NMV2Texture 
                     if (packBufSlot) {
                         const uint32_t declUboSz = (uboSlotSizes && slot < kNMV2MaxComputeBufferSlots)
                             ? uboSlotSizes[slot] : 0u;
+                        uint64_t packedBytes = sz;
                         const NmEmitStatus pst = (isUbo && chosenBuf)
                             ? nm_v2_pack_ubo_or_stage(_cmdBuf, chosenBuf, chosenOff, sz,
                                                       slotPtr(NM_A740_SLOT_BUFFER_BASE + slot), &chosenResVal,
-                                                      nullptr, YES, declUboSz)
+                                                      nullptr, YES, declUboSz, &packedBytes)
                             : (isUbo
                                 ? nm_a740_pack_ubo_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
                                 : nm_a740_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot)));
@@ -42435,6 +42512,9 @@ static void nm_v2_trace_descriptor(uint32_t pass, const char *name, NMV2Texture 
                                        message:[NSString stringWithFormat:@"graphics set %u buffer slot %u descriptor pack failed (status=%d, va=0x%llx, sz=%llu)",
                                                                           bindlessSlot, slot, (int)pst, (unsigned long long)va, (unsigned long long)sz]];
                             return NO;
+                        }
+                        if (packedBytes < sz && _pipeline->_fsUsesDescSet1) {
+                            shortUboMasks[bindlessSlot] |= 1u << slot;
                         }
                         markWritten(NM_A740_SLOT_BUFFER_BASE + slot);
                     }
@@ -43179,12 +43259,14 @@ static void nm_v2_trace_descriptor(uint32_t pass, const char *name, NMV2Texture 
         _vsDirtyBufMask &= ~vsReflBufMask;
         _hasEmittedVsBindless = YES;
         _lastVsBindlessPso = _pipeline;
+        _vsShortUboMask = shortUboMasks[0];
     }
     if (preparedFsBindless) {
         _fsBindlessDirty = NO;
         _fsDirtyBufMask &= ~fsReflBufMask;
         _hasEmittedFsBindless = YES;
         _lastFsBindlessPso = _pipeline;
+        _fsShortUboMask = shortUboMasks[1];
     }
     if (preparedVsDirectUbos) {
         _vsDirectUboDirtyBufMask &= ~_pipeline->_vsDirectUboRefBufMask;
@@ -44334,6 +44416,8 @@ regularIndexed:
     _fillMode = 0u;
     _stencilFrontRef = 0;
     _stencilBackRef = 0;
+    // Parallel children share attachments, not the previous child's blend constant.
+    [self setBlendColorRed:0.0f green:0.0f blue:0.0f alpha:0.0f];
     _depthBias = 0.0f;
     _depthSlopeScale = 0.0f;
     _depthBiasClamp = 0.0f;
@@ -44355,6 +44439,8 @@ regularIndexed:
     _fsDirectUboDirtyBufMask = 0u;
     _lastVsBindlessPso = nil;
     _lastFsBindlessPso = nil;
+    _vsShortUboMask = 0u;
+    _fsShortUboMask = 0u;
     _vsBufMask = 0u;
     _fsBufMask = 0u;
     _vsTexMaskLo = 0ULL;
