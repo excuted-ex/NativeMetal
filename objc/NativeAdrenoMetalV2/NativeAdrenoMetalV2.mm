@@ -45364,6 +45364,7 @@ static bool nm_v2_ycbcr_trace_on(void) {
 
 static void nm_v2_trace_ycbcr_use(NMV2Texture *tex, NMV2YcbcrRgbEntry *entry, uint32_t seed, uint64_t hash, uint64_t cbSeq,
                                   const char *what) {
+    (void)tex;
     if (__builtin_expect(!nm_v2_ycbcr_trace_on(), 1)) return;
     uint32_t rgb[4] = {};
     NMV2Texture *copy = entry->_rgbTex;
