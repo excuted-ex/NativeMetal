@@ -12,6 +12,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+mod autotune;
+use autotune::{RpTuneChoice, RpTuneEntry};
+
 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
 use backend_xnu_adreno::IbSubmitSegment;
 use backend_xnu_adreno::{Ib2Patch, ScopedImportAccess, XnuAdrenoBackend};
@@ -153,7 +156,10 @@ struct NmPm4EmitConfig {
     lrz_tracker: *mut NmPm4LrzTracker,
     vsc_bo_va: u64,
     vsc_bo_bytes: u32,
-    reserved_vsc: u32,
+    bin_preamble_dwords: u32,
+    bin_preamble_va: u64,
+    bin_preamble_bv_dwords: u32,
+    reserved_bin_preamble: u32,
 }
 
 #[repr(C)]
@@ -163,6 +169,13 @@ struct NmPm4OqConfig {
     scratch_bytes: u32,
     reserved: u32,
     scratch_token: NmResourceToken,
+}
+
+/// Where the pass profiler looks for its trigger file and writes its reports: NM_PROF_DIR, which the Objective-C layer points at the
+/// process's own cache directory because sandboxes hide /tmp.
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+fn prof_dir() -> String {
+    std::env::var("NM_PROF_DIR").unwrap_or_else(|_| "/tmp".to_string())
 }
 
 #[inline]
@@ -284,7 +297,8 @@ unsafe extern "C" {
         opcode_out: *mut u32,
     ) -> i32;
     fn nm_pm4_a740_last_error_detail() -> *const core::ffi::c_char;
-    fn nm_pm4_a740_compile_pso_draw_state(
+    fn nm_pm4_a740_compile_pso_draw_state_for_chip(
+        chip_id: u32,
         pl: *const native_metal_schema::NmRenderPipelinePayload,
         mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
         link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
@@ -303,6 +317,12 @@ unsafe extern "C" {
         out_word_count: *mut u32,
     ) -> i32;
     fn nm_pm4_a740_profile_arm(ts_bo_va: u64, max_slots: u32);
+    fn nm_pm4_a740_build_bin_preamble(
+        chip_id: u32,
+        words: *mut u32,
+        out_dwords: *mut u32,
+        out_bv_dwords: *mut u32,
+    ) -> i32;
     fn nm_pm4_a740_profile_take(
         out_entries: *mut NmPm4PassProfileEntry,
         max_entries: u32,
@@ -323,6 +343,30 @@ unsafe extern "C" {
         max_probes: u32,
         out_saw_candidate: *mut u32,
     ) -> u32;
+    fn nm_pm4_a740_rp_tune_arm(choices: *const RpTuneChoice, count: u32, ts_va: u64, max_slots: u32);
+    fn nm_pm4_a740_rp_tune_take(out: *mut RpTuneEntry, max_entries: u32) -> u32;
+    fn nm_pm4_a740_feature_enabled(feature: *const core::ffi::c_char) -> i32;
+}
+
+/// Regions of the timestamp buffer of the render mode selection, one submission each.
+const RP_TUNE_REGIONS: usize = 8;
+const RP_TUNE_SLOTS: usize = 32;
+
+#[derive(Default)]
+struct RpTuneState {
+    enabled: Option<bool>,
+    tune: autotune::RpAutotune,
+    bo: Option<(u64, NmResourceToken, u64, usize)>,
+    pending: [Option<(u64, Vec<RpTuneEntry>)>; RP_TUNE_REGIONS],
+    submits: u64,
+}
+
+/// What one submission gives the emitter: the known passes' modes and the region for its times.
+struct RpTuneArm {
+    choices: [RpTuneChoice; 64],
+    count: u32,
+    va: u64,
+    region: usize,
 }
 
 #[repr(C)]
@@ -347,6 +391,12 @@ struct LinearFbAdaptTracker {
     probe_bo: Option<(u64, NmResourceToken, u64, usize)>,
     pending: Option<(u64, Vec<NmPm4LinearFbProbeEntry>)>,
     slots: [LinearFbAdaptSlot; 16],
+}
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+fn rp_tune_now() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1
 }
 
 impl LinearFbAdaptTracker {
@@ -634,12 +684,18 @@ struct DeviceInner {
     vsc_last_used: Option<std::time::Instant>,
     /// Active commits that captured `vsc_bo` VA in Phase 1 before Phase 3 fence push.
     vsc_commit_pins: u32,
+    /// Adreno 740 VSC BO size after visibility-stream overflows (0 = configured size).
+    vsc_grown_bytes: u64,
     pending_vsc_bo_frees: Vec<NmResourceToken>,
+    /// Registers the CP restores between bins after a preemption:
+    /// `(as_generation, token, gpu_va, BR dwords, BV dwords)`, kept for the life of the device.
+    bin_preamble_bo: Option<(u64, NmResourceToken, u64, u32, u32)>,
     /// Lazily allocated 16 KiB BO for NATIVE_METAL_PROFILE_PASSES=1 hardware CP timestamps:
     /// `(as_generation, token, gpu_va, cpu_ptr_usize)`.
     profile_ts_bo: Option<(u64, NmResourceToken, u64, usize, u64)>,
     /// Non-blocking hardware-timestamp-guided GMEM promoter for large LINEAR FB-fetch passes.
     linear_fb_adapt: LinearFbAdaptTracker,
+    rp_tune: RpTuneState,
     /// Freed BO `(va, size_bytes)` ranges pending cross-pass LRZ slot invalidation in Phase 2.
     pending_lrz_invalidations: Vec<(u64, u64)>,
     /// Bounded diagnostic detail string for the most recent failed FFI call on this device.
@@ -786,6 +842,18 @@ impl BatchPools {
 }
 
 impl DeviceInner {
+    /// Remember the passes a submission may run either way and, when timed, where its times go.
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+    fn rp_tune_submitted(&mut self, region: usize, fence: u64, entries: &[RpTuneEntry]) {
+        let now = rp_tune_now();
+        for e in entries {
+            self.rp_tune.tune.seen(e.sig, now);
+        }
+        if region < RP_TUNE_REGIONS && entries.iter().any(|e| e.end_slot != u32::MAX) {
+            self.rp_tune.pending[region] = Some((fence, entries.to_vec()));
+        }
+    }
+
     fn checkout_plan(&mut self, batch_id: u64) -> CommandPlan {
         let chip_id = self.backend.device_info().chip_id;
         if let Ok(mut p) = self.pools.lock() {
@@ -840,6 +908,24 @@ fn parse_vsc_bo_bytes(env_val: Option<&str>) -> u64 {
     mb * MIB
 }
 
+/// Whether the GPU recorded a visibility-stream overflow in an Adreno 740 VSC BO
+/// (`emit_gmem_binning_pass_end` in gmem_a740.cpp writes the pitch at state + 0x100 / + 0x104).
+#[allow(dead_code)]
+fn a740_vsc_stream_overflowed(ptr: *const u8, len: usize, vsc_bytes: u32) -> bool {
+    const PIPES: usize = 32;
+    const PRIM_PITCH: usize = 131_072;
+    const DRAW_PITCH: usize = 65_536;
+    let scale = (vsc_bytes as usize / (8 * 1024 * 1024)).clamp(1, 8);
+    let state = PIPES * (PRIM_PITCH + DRAW_PITCH) * scale + 0x1000;
+    if ptr.is_null() || len < state + 0x108 {
+        return false;
+    }
+    unsafe {
+        core::ptr::read_volatile(ptr.add(state + 0x100).cast::<u32>()) != 0
+            || core::ptr::read_volatile(ptr.add(state + 0x104).cast::<u32>()) != 0
+    }
+}
+
 impl Drop for DeviceInner {
     fn drop(&mut self) {
         if let Some((_, tok, _, _)) = self.lrz_scratch_bo.take() {
@@ -851,7 +937,13 @@ impl Drop for DeviceInner {
         for tok in core::mem::take(&mut self.pending_vsc_bo_frees) {
             let _ = self.backend.free_bo(tok);
         }
+        if let Some((_, tok, _, _, _)) = self.bin_preamble_bo.take() {
+            let _ = self.backend.free_bo(tok);
+        }
         if let Some((_, tok, _, _, _)) = self.profile_ts_bo.take() {
+            let _ = self.backend.free_bo(tok);
+        }
+        if let Some((_, tok, _, _)) = self.rp_tune.bo.take() {
             let _ = self.backend.free_bo(tok);
         }
         if let Some((_, tok, _, _)) = self.linear_fb_adapt.probe_bo.take() {
@@ -1501,6 +1593,85 @@ pub struct NmV2Device {
 }
 
 impl NmV2Device {
+    /// Harvest the times of finished submissions, choose this one's render modes and lend it a region for its own times. Submissions
+    /// without a tiled pass (`tiled`) stay out; one the profiler times (not `timed`) gets the modes only.
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+    fn rp_tune_prepare(&self, g: &mut DeviceInner, as_gen: u64, tiled: bool, timed: bool) -> Option<RpTuneArm> {
+        let enabled = *g.rp_tune.enabled.get_or_insert_with(|| unsafe { nm_pm4_a740_feature_enabled(c"autotune".as_ptr()) != 0 });
+        if !enabled || !tiled {
+            return None;
+        }
+        let now = rp_tune_now();
+        let mut arm = RpTuneArm { choices: [RpTuneChoice::default(); 64], count: 0, va: 0, region: RP_TUNE_REGIONS };
+        if !g.rp_tune.tune.active() {
+            return Some(arm);
+        }
+        const BYTES: usize = RP_TUNE_REGIONS * RP_TUNE_SLOTS * 8;
+        let mut bo = g.rp_tune.bo.filter(|b| b.0 == as_gen);
+        if bo.is_none() {
+            if let Some((_, old, _, _)) = g.rp_tune.bo.take() {
+                let _ = g.backend.free_bo(old);
+            }
+            g.rp_tune.pending = Default::default();
+            let req = ResourceAllocRequest {
+                kind: ResourceKind::Buffer as u16,
+                size_bytes: 4096,
+                align_bytes: 4096,
+                layout: ImageLayout::Linear as u16,
+                pixel_format: 0,
+                width: 4096,
+                height: 1,
+                stride_bytes: 4096,
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                    cpu_access_mask: 3,
+                    gpu_access_mask: 3,
+                    capability_flags: 0,
+                },
+                external_handle: None,
+            };
+            if let Ok(desc) = g.backend.allocate_or_import(&req) {
+                match g.backend.bo_cpu_ptr(desc.token) {
+                    Some((ptr, len)) if !ptr.is_null() && len >= BYTES => {
+                        unsafe { core::ptr::write_bytes(ptr, 0, BYTES) };
+                        let _ = g.backend.make_gpu_visible(desc.token);
+                        bo = Some((as_gen, desc.token, desc.gpu_addr.va, ptr as usize));
+                    }
+                    _ => {
+                        let _ = g.backend.free_bo(desc.token);
+                    }
+                }
+            }
+            g.rp_tune.bo = bo;
+        }
+        if let Some((_, tok, va, cpu)) = bo {
+            let retired = self.retired_fence.load(Ordering::Acquire).max(g.last_completed_fence);
+            for region in 0..RP_TUNE_REGIONS {
+                if g.rp_tune.pending[region].as_ref().is_some_and(|(f, _)| retired >= *f) {
+                    let (_, entries) = g.rp_tune.pending[region].take().unwrap_or_default();
+                    let _ = g.backend.make_cpu_visible(tok);
+                    let ts = unsafe { core::slice::from_raw_parts((cpu as *const u64).add(region * RP_TUNE_SLOTS), RP_TUNE_SLOTS) };
+                    for e in entries {
+                        let (a, b) = (e.start_slot as usize, e.end_slot as usize);
+                        if a < RP_TUNE_SLOTS && b < RP_TUNE_SLOTS && ts[b] > ts[a] {
+                            g.rp_tune.tune.record(e.sig, e.mode, ts[b] - ts[a], now);
+                        }
+                    }
+                }
+                if timed && arm.region == RP_TUNE_REGIONS && g.rp_tune.pending[region].is_none() {
+                    arm.region = region;
+                    arm.va = va + (region * RP_TUNE_SLOTS * 8) as u64;
+                }
+            }
+        }
+        arm.count = g.rp_tune.tune.choose(&mut arm.choices);
+        g.rp_tune.submits += 1;
+        if g.rp_tune.submits % 600 == 0 && std::env::var_os("NM_AUTOTUNE_LOG").is_some() {
+            eprintln!("[NM-AUTOTUNE]{}", g.rp_tune.tune.log());
+        }
+        Some(arm)
+    }
+
     fn checkout_plan(&self, batch_id: u64) -> CommandPlan {
         // Pop under `self.pools` in O(1), then initialize/attach leases outside the lock so
         // `nm_v2_batch_create` on worker threads never contends with `checkin_plan`'s reset/free.
@@ -2039,9 +2210,12 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             vsc_bo: None,
             vsc_last_used: None,
             vsc_commit_pins: 0,
+            vsc_grown_bytes: 0,
             pending_vsc_bo_frees: Vec::new(),
+            bin_preamble_bo: None,
             profile_ts_bo: None,
             linear_fb_adapt: LinearFbAdaptTracker::default(),
+            rp_tune: RpTuneState::default(),
             pending_lrz_invalidations: Vec::new(),
             last_error: String::new(),
             pools,
@@ -4838,6 +5012,71 @@ pub extern "C" fn nm_v2_resource_pair_ubwc_companion(
     })
 }
 
+/// Whether the kernel hands a surface's UBWC companion to a consumer in another process.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_supports_companion_map(dev: *mut NmV2Device) -> i32 {
+    if dev.is_null() {
+        return 0;
+    }
+    let d = unsafe { &*dev };
+    let Ok(g) = d.inner.lock() else {
+        return 0;
+    };
+    i32::from(g.backend.companion_map_supported())
+}
+
+/// Map the UBWC companion paired with the surface at `surface` by its producer. `out_layout` receives the pixel offset, the
+/// pixel pitch and the flag pitch. `NM_V2_ERR_BACKEND` when the surface has none.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_map_ubwc_companion(
+    dev: *mut NmV2Device,
+    surface: u64,
+    out_address: *mut u64,
+    out_bytes: *mut u64,
+    out_layout: *mut u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || surface == 0 || out_address.is_null() || out_bytes.is_null() || out_layout.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match g.backend.map_ubwc_companion(surface) {
+            Ok(r) => {
+                unsafe {
+                    *out_address = r.address;
+                    *out_bytes = r.bytes;
+                    *out_layout = r.pixel_offset;
+                    *out_layout.add(1) = r.pixel_pitch;
+                    *out_layout.add(2) = r.flag_pitch;
+                }
+                NM_V2_OK
+            }
+            Err(backend_xnu_adreno::XnuAdrenoError::UnsupportedMethod(_)) => NM_V2_ERR_UNSUPPORTED,
+            Err(_) => NM_V2_ERR_BACKEND,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_unmap_ubwc_companion(dev: *mut NmV2Device, address: u64) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || address == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match g.backend.unmap_ubwc_companion(address) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_BACKEND,
+        }
+    })
+}
+
 /// Returns 1 when the connected kernel advertises `NativeAdrenoParamsUbwcCompanionState`
 /// (bit 12 in `params.flags`), else 0.
 #[unsafe(no_mangle)]
@@ -5400,7 +5639,8 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
             let st = unsafe {
-                nm_pm4_a740_compile_pso_draw_state(
+                nm_pm4_a740_compile_pso_draw_state_for_chip(
+                    d.chip_id,
                     &pso_pl,
                     mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
                     link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
@@ -11458,6 +11698,10 @@ fn batch_commit_impl(
                 return NM_V2_ERR_FAULT;
             };
             if p.active_pass_id() != 0 {
+                let open = format!("pass {} of {} is still open at commit", p.active_pass_id(), p.pass_count());
+                if let Ok(mut g) = d.inner.lock() {
+                    g.last_error = open;
+                }
                 return NM_V2_ERR_PLAN;
             }
             core::mem::replace(&mut *p, replacement)
@@ -11489,12 +11733,16 @@ fn batch_commit_impl(
             });
             let mut pre_pid: Option<(&'static str, u64, bool, bool)> = None;
             let mut pre_global = false;
-            if prof_mode == 0u32 {
+            // The trigger files cost a stat() every tenth commit: only looked for with NM_PROF_TRIGGER=1.
+            static PROF_TRIGGER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let trigger = *PROF_TRIGGER
+                .get_or_init(|| std::env::var("NM_PROF_TRIGGER").is_ok_and(|v| !v.is_empty() && v != "0"));
+            if prof_mode == 0u32 && trigger {
                 let approx_sub = d.submit_seq_atomic.load(Ordering::Relaxed);
                 if approx_sub % 10 == 0 {
                     static PID_TRIGGER_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
                     let pid_trig = PID_TRIGGER_PATH
-                        .get_or_init(|| format!("/tmp/nm_prof_trigger_{}", std::process::id()));
+                        .get_or_init(|| format!("{}/nm_prof_trigger", prof_dir()));
                     if let Ok(meta) = std::fs::metadata(pid_trig) {
                         let mtime_key = meta
                             .modified()
@@ -11638,6 +11886,8 @@ fn batch_commit_impl(
         } else {
             None
         };
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        let mut bin_preamble = (0u64, 0u32, 0u32);
         let (as_gen, mut opt_prepared, mut bl_cpu_ptrs, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg, direct_ring_win) = {
             let Ok(mut g) = d.inner.lock() else {
                 if let Some(s) = opt_scratch.take() {
@@ -11955,26 +12205,98 @@ fn batch_commit_impl(
                         lrz_reset = true;
                     }
                 }
-                static VSC_OVERRIDE: std::sync::OnceLock<i8> = std::sync::OnceLock::new();
-                let vsc_override = *VSC_OVERRIDE.get_or_init(|| {
-                    match std::env::var("NATIVE_METAL_DISABLE_HW_VSC").as_deref() {
-                        Ok(v) if !v.is_empty() && v != "0" => 1,
-                        Ok("0") => 0,
-                        _ => -1,
+                // Every render pass may use GMEM, and the kernel may preempt it between bins.
+                static AMBLE_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let amble_disabled = *AMBLE_DISABLED.get_or_init(|| {
+                    std::env::var("NM_A740_DISABLE")
+                        .is_ok_and(|v| v == "all" || v.split('+').any(|f| f == "bin-amble"))
+                });
+                if !amble_disabled && d.chip_id != native_metal_schema::ADRENO750_CHIP_ID {
+                    if let Some((saved_gen, old, _, _, _)) = g.bin_preamble_bo {
+                        if saved_gen != as_gen {
+                            g.queue_vsc_bo_free(old);
+                            g.bin_preamble_bo = None;
+                        }
                     }
+                    if g.bin_preamble_bo.is_none() {
+                        const BYTES: usize = 4096;
+                        let req = ResourceAllocRequest {
+                            kind: ResourceKind::Buffer as u16,
+                            size_bytes: BYTES as u64,
+                            align_bytes: 4096,
+                            layout: ImageLayout::Linear as u16,
+                            pixel_format: 0,
+                            width: BYTES as u32,
+                            height: 1,
+                            stride_bytes: BYTES as u32,
+                            visibility: NmVisibilityContract {
+                                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                                cpu_access_mask: 3,
+                                gpu_access_mask: 3,
+                                capability_flags: 0,
+                            },
+                            external_handle: None,
+                        };
+                        if let Ok(desc) = g.backend.allocate_or_import(&req) {
+                            let (mut br, mut bv) = (0u32, 0u32);
+                            let mut words = [0u32; BYTES / 4];
+                            let built = unsafe {
+                                nm_pm4_a740_build_bin_preamble(d.chip_id, words.as_mut_ptr(), &mut br, &mut bv)
+                            } == 0;
+                            match g.backend.bo_cpu_ptr(desc.token) {
+                                Some((ptr, len)) if built && !ptr.is_null() && len >= BYTES => {
+                                    unsafe {
+                                        core::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, ptr, BYTES);
+                                    }
+                                    let _ = g.backend.make_gpu_visible(desc.token);
+                                    g.bin_preamble_bo = Some((as_gen, desc.token, desc.gpu_addr.va, br, bv));
+                                }
+                                _ => {
+                                    let _ = g.backend.free_bo(desc.token);
+                                }
+                            }
+                        }
+                    }
+                    if let Some((_, _, va, br, bv)) = g.bin_preamble_bo {
+                        bin_preamble = (va, br, bv);
+                    }
+                }
+                static VSC_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let vsc_disabled = *VSC_DISABLED.get_or_init(|| {
+                    std::env::var("NATIVE_METAL_DISABLE_HW_VSC")
+                        .is_ok_and(|v| !v.is_empty() && !v.starts_with('0'))
                 });
                 let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
-                let vsc_disabled = if vsc_override >= 0 {
-                    vsc_override != 0
-                } else {
-                    !is_a750
-                };
-                if !vsc_disabled {
+                // The emitter bins only when it receives a VSC BO.
+                static A740_VSC_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let vsc_chip_ok = is_a750
+                    || !*A740_VSC_DISABLED.get_or_init(|| {
+                        std::env::var("NM_A740_DISABLE")
+                            .is_ok_and(|v| v == "all" || v.split('+').any(|f| f == "vsc"))
+                    });
+                if !vsc_disabled && vsc_chip_ok {
                     let has_rp = opt_prepared.as_ref().map_or_else(
                         || taken_plan.pass_count() > 0,
                         |p| p.telemetry.sysmem_pass_count > 0 || p.telemetry.gmem_pass_count > 0,
                     );
-                    let need_vsc_alloc = match g.vsc_bo {
+                    // Mesa tu6_lazy_init_vsc (tu_cmd_buffer.cc:264-275): after an overflow the next
+                    // command buffer uses streams twice as large.
+                    const A740_VSC_MAX_BYTES: u32 = 64 * 1024 * 1024;
+                    let vsc_grow_to = match g.vsc_bo {
+                        Some((saved_gen, tok, _, sz))
+                            if !is_a750 && saved_gen == as_gen && sz < A740_VSC_MAX_BYTES =>
+                        {
+                            g.backend
+                                .bo_cpu_ptr(tok)
+                                .filter(|(p, len)| a740_vsc_stream_overflowed(*p, *len, sz))
+                                .map(|_| u64::from(sz) * 2)
+                        }
+                        _ => None,
+                    };
+                    if let Some(bytes) = vsc_grow_to {
+                        g.vsc_grown_bytes = bytes;
+                    }
+                    let need_vsc_alloc = vsc_grow_to.is_some() || match g.vsc_bo {
                         Some((saved_gen, _, va, sz)) if saved_gen == as_gen && va != 0 && sz > 0 => {
                             if has_rp {
                                 g.vsc_last_used = Some(std::time::Instant::now());
@@ -12004,11 +12326,12 @@ fn batch_commit_impl(
                         } else {
                             static A740_VSC_BO_BYTES_CFG: std::sync::OnceLock<u64> =
                                 std::sync::OnceLock::new();
-                            *A740_VSC_BO_BYTES_CFG.get_or_init(|| {
+                            let cfg = *A740_VSC_BO_BYTES_CFG.get_or_init(|| {
                                 parse_vsc_bo_bytes(
                                     std::env::var("NATIVE_METAL_VSC_BO_MB").ok().as_deref(),
                                 )
-                            })
+                            });
+                            cfg.max(g.vsc_grown_bytes)
                         };
                         let req = ResourceAllocRequest {
                             kind: ResourceKind::Buffer as u16,
@@ -12273,6 +12596,10 @@ fn batch_commit_impl(
                     ([0u64; 16], 0u32, [0u64; 16], 0u32, 0u64)
                 }
             };
+            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+            let rp_tune_arm = d.rp_tune_prepare(&mut g, as_gen, vsc_va != 0, prof_va == 0);
+            #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
+            let rp_tune_arm: Option<RpTuneArm> = None;
             if lrz_va != 0 {
                 g.lrz_commit_pins = g.lrz_commit_pins.saturating_add(1);
             }
@@ -12287,8 +12614,9 @@ fn batch_commit_impl(
             };
             #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
             let direct_ring_win: Option<()> = None;
-            (as_gen, opt_prepared, bl_cpu_ptrs, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg, direct_ring_win)
+            (as_gen, opt_prepared, bl_cpu_ptrs, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, (fb_adapt_cfg, rp_tune_arm), direct_ring_win)
         };
+        let (fb_adapt_cfg, rp_tune_arm) = fb_adapt_cfg;
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         struct DirectRingPinGuard<'a> {
             inner: &'a std::sync::Mutex<DeviceInner>,
@@ -12651,7 +12979,10 @@ fn batch_commit_impl(
                 lrz_tracker: lrz_tracker_ptr,
                 vsc_bo_va,
                 vsc_bo_bytes,
-                reserved_vsc: 0,
+                bin_preamble_dwords: bin_preamble.1,
+                bin_preamble_va: bin_preamble.0,
+                bin_preamble_bv_dwords: bin_preamble.2,
+                reserved_bin_preamble: 0,
             };
             let mut seg_res = NmPm4SegmentedResult {
                 words: core::ptr::null_mut(),
@@ -12703,6 +13034,9 @@ fn batch_commit_impl(
             if prof_ts_va != 0 && cmd_cnt > 0 {
                 let arm_slots = 2048u32 | if prof_want_ctrs { 0x8000_0000u32 } else { 0u32 };
                 unsafe { nm_pm4_a740_profile_arm(prof_ts_va, arm_slots); }
+            }
+            if let Some(t) = &rp_tune_arm {
+                unsafe { nm_pm4_a740_rp_tune_arm(t.choices.as_ptr(), t.count, t.va, RP_TUNE_SLOTS as u32) };
             }
             let fb_adapt_armed = fb_adapt_cfg.1 > 0 || fb_adapt_cfg.3 > 0 || fb_adapt_cfg.4 != 0;
             if fb_adapt_armed {
@@ -12769,6 +13103,13 @@ fn batch_commit_impl(
             if let Some(leases) = saved_pinned_leases {
                 fb.leases = leases;
             }
+            let rp_tuned = if rp_tune_arm.is_some() {
+                let mut e = [RpTuneEntry::default(); 16];
+                let n = unsafe { nm_pm4_a740_rp_tune_take(e.as_mut_ptr(), 16) } as usize;
+                e[..n].to_vec()
+            } else {
+                Vec::new()
+            };
             if rc != 0 {
                 if fb_adapt_armed {
                     unsafe {
@@ -12809,9 +13150,9 @@ fn batch_commit_impl(
                     nm_pm4_a740_linear_fb_adapt_take(probes.as_mut_ptr(), 16, &mut saw_cand)
                 } as usize;
                 let v = if n > 0 { probes[..n].to_vec() } else { Vec::new() };
-                (saw_cand != 0 || direct_target.out_saw_fb_candidate != 0, v)
+                (saw_cand != 0 || direct_target.out_saw_fb_candidate != 0, v, rp_tuned)
             } else {
-                (direct_target.out_saw_fb_candidate != 0, Vec::new())
+                (direct_target.out_saw_fb_candidate != 0, Vec::new(), rp_tuned)
             };
             let direct_used = direct_target.out_direct_used != 0;
             let direct_out = if direct_used {
@@ -13796,6 +14137,9 @@ fn batch_commit_impl(
         let _ = (prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_submit_id, prof_from_trigger, &prof_trigger_path, &fb_adapt_cfg);
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
+            if let Some(t) = &rp_tune_arm {
+                g.rp_tune_submitted(t.region, fence.value, &fb_adapt_captured.2);
+            }
             if fb_adapt_captured.0 {
                 g.linear_fb_adapt.seen_candidate = true;
             }
@@ -14062,9 +14406,7 @@ fn batch_commit_impl(
                         let _ = std::fs::write(tmp_dir.join(format!("nm_prof_dump_{}.txt", std::process::id())), &report);
                         let _ = std::fs::write(tmp_dir.join(format!("nm_prof_dump_{}_{}.txt", std::process::id(), prof_submit_id)), &report);
                         let _ = std::fs::write(tmp_dir.join("nm_prof_dump.txt"), &report);
-                        let dump_path = format!("/tmp/nm_prof_dump_{}.txt", std::process::id());
-                        let _ = std::fs::write(&dump_path, &report);
-                        let _ = std::fs::write("/tmp/nm_prof_dump.txt", &report);
+                        let _ = std::fs::write(format!("{}/nm_prof_dump_{}.txt", prof_dir(), prof_submit_id), &report);
                         if let Some(ref tp) = prof_trigger_path {
                             let _ = std::fs::remove_file(tp);
                         }

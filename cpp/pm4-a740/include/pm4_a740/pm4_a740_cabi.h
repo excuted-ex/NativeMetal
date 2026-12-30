@@ -68,8 +68,17 @@ typedef struct NmPm4EmitConfig {
     NmPm4LrzTracker *lrz_tracker; /* optional cross-pass persistent LRZ slot tracker (NULL = intra-pass only) */
     uint64_t vsc_bo_va;         /* optional 4 KiB-aligned GPU VA for HW VSC binning streams (0 disables HW VSC) */
     uint32_t vsc_bo_bytes;      /* byte capacity of vsc_bo_va (>= 4 MiB for 32-pipe A750 VSC) */
-    uint32_t reserved_vsc;
+    uint32_t bin_preamble_dwords;    /* of nm_pm4_a740_build_bin_preamble, for BR */
+    uint64_t bin_preamble_va;        /* GPU buffer that holds its words for as long as the device lives (0: none) */
+    uint32_t bin_preamble_bv_dwords; /* for BV */
+    uint32_t reserved_bin_preamble;
 } NmPm4EmitConfig;
+
+/* The registers the CP restores when it returns to a GMEM pass after a preemption between bins (tu_emit_bin_preamble): the part for BR at
+ * the start of `words`, the part for BV NM_PM4_BIN_PREAMBLE_BV_OFFSET bytes after it. `words` holds NM_PM4_BIN_PREAMBLE_BYTES. */
+#define NM_PM4_BIN_PREAMBLE_BV_OFFSET 2048u
+#define NM_PM4_BIN_PREAMBLE_BYTES 4096u
+int32_t nm_pm4_a740_build_bin_preamble(uint32_t chip_id, uint32_t *words, uint32_t *out_dwords, uint32_t *out_bv_dwords);
 
 /* Optional occlusion query scratch configuration passed to `*_with_oq` emit entry points
  * (preserves `sizeof(NmPm4EmitConfig) == 48` backwards compatibility). */
@@ -213,6 +222,15 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
     uint32_t *out_words,
     uint32_t out_capacity_words,
     uint32_t *out_word_count);
+NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
+    uint32_t chip_id,
+    const NmRenderPipelinePayload *pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count);
 
 /* Pre-compile the immutable VS-only subset of a render pipeline for HW-VSC BINNING_PASS
  * (`CP_SET_DRAW_STATE` group_id=0, paired inline with `emit_render_pipeline_state_binning_dynamic`). */
@@ -252,6 +270,11 @@ void nm_pm4_a740_set_a740_gmem_clear_ubwc_override(int state);
 void nm_pm4_a740_set_a740_3d_sysmem_1x_override(int state);
 /* Host-test override for A740 1x SYSMEM default (NATIVE_METAL_PREFER_SYSMEM_1X, -1=env, 0=off, 1=on). */
 void nm_pm4_a740_set_a740_prefer_sysmem_1x_override(int state);
+/* Hardware paths of Adreno 740. Those that Turnip enables by default are on here as well:
+ * generic-clear, subpass-fence, vsc, vsc-empty-skip, sds, vsc-indirect, vsc-fb, gmem-full (this one on
+ * Adreno 750 too). short-present has no Turnip counterpart and is off. NM_A740_DISABLE and NM_A740_ENABLE take
+ * "all" or a '+'-separated list; NM_A740_DISABLE wins. */
+int nm_pm4_a740_feature_enabled(const char *feature);
 
 /* Optional per-pass hardware CP_ALWAYS_ON_COUNTER profiler (zero overhead when unarmed). */
 /* NATIVE_METAL_PROFILE_CTRS=1 layout inside the pass-profile BO: per timestamp slot, 52 dwords of
@@ -292,6 +315,23 @@ void nm_pm4_a740_linear_fb_adapt_arm(const uint64_t *promote_sigs, uint32_t prom
                                      uint64_t probe_ts_va, uint32_t max_slots);
 uint32_t nm_pm4_a740_linear_fb_adapt_take(NmPm4LinearFbProbeEntry *out_probes, uint32_t max_probes,
                                           uint32_t *out_saw_candidate);
+
+/* Render mode by measured time (rust/native-metal-v2-ffi/src/autotune.rs). A pass that could run in GMEM or SYSMEM takes the mode given
+ * for its signature, or the emitter's own choice while it has none, and its GPU time goes to two slots of ts_va (always-on counter). */
+typedef struct NmPm4RpTuneChoice {
+    uint64_t sig;
+    uint32_t mode;        /* 0 SYSMEM, 1 GMEM */
+    uint32_t reserved;
+} NmPm4RpTuneChoice;
+typedef struct NmPm4RpTuneEntry {
+    uint64_t sig;
+    uint32_t mode;        /* the mode it ran in */
+    uint32_t start_slot;  /* UINT32_MAX: not timed */
+    uint32_t end_slot;
+    uint32_t reserved;
+} NmPm4RpTuneEntry;
+void nm_pm4_a740_rp_tune_arm(const NmPm4RpTuneChoice *choices, uint32_t count, uint64_t ts_va, uint32_t max_slots);
+uint32_t nm_pm4_a740_rp_tune_take(NmPm4RpTuneEntry *out, uint32_t max_entries);
 
 #ifdef __cplusplus
 }
